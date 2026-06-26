@@ -1,0 +1,724 @@
+package graph
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/cgrossde/teamscli/internal/idcache"
+)
+
+// MailAddress holds a display name and SMTP address for an email sender/recipient.
+type MailAddress struct {
+	Name    string `json:"name"`
+	Address string `json:"address"`
+}
+
+// mailEmailAddress is the Graph API shape: {"emailAddress": {"name":..., "address":...}}
+type mailEmailAddress struct {
+	EmailAddress struct {
+		Name    string `json:"name"`
+		Address string `json:"address"`
+	} `json:"emailAddress"`
+}
+
+// MailMessage represents one Outlook message from the Graph API.
+// All fields are populated from mailMessageRaw.toMailMessage().
+type MailMessage struct {
+	ID             string        `json:"id"`
+	ConversationID string        `json:"conversationId"`
+	Subject        string        `json:"subject"`
+	IsRead         bool          `json:"isRead"`
+	HasAttachments bool          `json:"hasAttachments"`
+	BodyPreview    string        `json:"bodyPreview"`
+	ReceivedAt     time.Time     `json:"-"`
+	From           MailAddress   `json:"-"`
+	ToRecipients   []MailAddress `json:"-"`
+	CcRecipients   []MailAddress `json:"-"`
+	Body           string        `json:"-"` // Markdown (or raw HTML when --html)
+	// ThreadCount is populated by ListMessages (dedup query).
+	ThreadCount int `json:"-"`
+}
+
+// mailMessageRaw is the wire shape returned by Graph for a single message.
+type mailMessageRaw struct {
+	ID             string `json:"id"`
+	ConversationID string `json:"conversationId"`
+	Subject        string `json:"subject"`
+	IsRead         bool   `json:"isRead"`
+	HasAttachments bool   `json:"hasAttachments"`
+	BodyPreview    string `json:"bodyPreview"`
+	ReceivedDateTime string `json:"receivedDateTime"`
+	From           mailEmailAddress   `json:"from"`
+	ToRecipients   []mailEmailAddress `json:"toRecipients"`
+	CcRecipients   []mailEmailAddress `json:"ccRecipients"`
+	Body           struct {
+		ContentType string `json:"contentType"`
+		Content     string `json:"content"`
+	} `json:"body"`
+}
+
+// toMailMessage converts a raw Graph message to a MailMessage.
+func (r mailMessageRaw) toMailMessage() MailMessage {
+	m := MailMessage{
+		ID:             r.ID,
+		ConversationID: r.ConversationID,
+		Subject:        r.Subject,
+		IsRead:         r.IsRead,
+		HasAttachments: r.HasAttachments,
+		BodyPreview:    r.BodyPreview,
+	}
+	// Parse receivedDateTime (RFC3339 / ISO8601).
+	if t, err := time.Parse(time.RFC3339, r.ReceivedDateTime); err == nil {
+		m.ReceivedAt = t
+	} else if t, err := time.Parse("2006-01-02T15:04:05Z", r.ReceivedDateTime); err == nil {
+		m.ReceivedAt = t
+	}
+	m.From = MailAddress{Name: r.From.EmailAddress.Name, Address: r.From.EmailAddress.Address}
+	for _, t := range r.ToRecipients {
+		m.ToRecipients = append(m.ToRecipients, MailAddress{Name: t.EmailAddress.Name, Address: t.EmailAddress.Address})
+	}
+	for _, c := range r.CcRecipients {
+		m.CcRecipients = append(m.CcRecipients, MailAddress{Name: c.EmailAddress.Name, Address: c.EmailAddress.Address})
+	}
+	// Convert body: HTML → Markdown; text → use as-is.
+	ct := strings.ToLower(r.Body.ContentType)
+	if ct == "html" {
+		m.Body = HTMLToMarkdown(r.Body.Content)
+	} else {
+		m.Body = r.Body.Content
+	}
+	return m
+}
+
+// mailListResponse is the OData envelope for a collection of messages.
+type mailListResponse struct {
+	Value    []mailMessageRaw `json:"value"`
+	NextLink string           `json:"@odata.nextLink"`
+	Count    int              `json:"@odata.count"`
+}
+
+// MailAttachment holds the name of a message attachment (lightweight — no MIME body).
+type MailAttachment struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// mailAttachmentListResponse is the OData envelope for a collection of attachments.
+type mailAttachmentListResponse struct {
+	Value []MailAttachment `json:"value"`
+}
+
+// ListMessagesOptions controls the behaviour of ListMessages.
+type ListMessagesOptions struct {
+	Since  time.Time
+	Before time.Time
+	Unread bool
+	Limit  int
+	Cursor string // raw @odata.nextLink URL from a previous call
+	Folder string // Graph well-known folder ID (e.g. "sentitems"); empty = /me/messages
+}
+
+// ListMessages fetches inbox messages, deduplicating by conversation.
+// Only the newest message of each conversation is returned; ThreadCount is
+// set to the number of messages in that conversation.
+//
+// Default limit: 20. Results are newest-first.
+func ListMessages(ctx context.Context, c *Client, opts ListMessagesOptions) ([]MailMessage, string, error) {
+	if opts.Limit <= 0 {
+		opts.Limit = 20
+	}
+
+	// If caller provided a cursor (raw nextLink), use it directly.
+	var path string
+	if opts.Cursor != "" {
+		path = opts.Cursor
+	} else {
+		path = buildListMessagesURL(opts)
+	}
+
+	var resp mailListResponse
+	if err := c.Get(ctx, path, &resp); err != nil {
+		return nil, "", fmt.Errorf("mail list: %w", err)
+	}
+
+	// Deduplicate by conversationId, keeping the newest per thread.
+	// Also track how many messages we've seen per conversation.
+	type entry struct {
+		msg   MailMessage
+		count int
+	}
+	seen := make(map[string]*entry)
+	order := make([]string, 0, len(resp.Value))
+
+	for _, raw := range resp.Value {
+		m := raw.toMailMessage()
+		if e, ok := seen[m.ConversationID]; ok {
+			e.count++
+			// Keep the newer message.
+			if m.ReceivedAt.After(e.msg.ReceivedAt) {
+				e.msg = m
+			}
+		} else {
+			seen[m.ConversationID] = &entry{msg: m, count: 1}
+			order = append(order, m.ConversationID)
+		}
+	}
+
+	// We need the actual thread counts for each conversation. The dedup above
+	// only counts messages returned in this page, which may not be complete
+	// for a conversation. Request the actual count per conversation via
+	// $filter=conversationId eq '...'&$count=true for each unique thread found.
+	// To avoid N+1 requests, we accept a known limitation: threadCount reflects
+	// the count of messages matching the same filter window. This is documented.
+	// For simplicity and performance, we use the count from the dedup result.
+
+	msgs := make([]MailMessage, 0, len(order))
+	for _, cid := range order {
+		e := seen[cid]
+		e.msg.ThreadCount = e.count
+		msgs = append(msgs, e.msg)
+	}
+
+	return msgs, resp.NextLink, nil
+}
+
+// buildListMessagesURL constructs the Graph API URL for listing inbox messages.
+func buildListMessagesURL(opts ListMessagesOptions) string {
+	var filters []string
+
+	if opts.Unread {
+		filters = append(filters, "isRead eq false")
+	}
+	if !opts.Since.IsZero() {
+		filters = append(filters, "receivedDateTime ge "+opts.Since.UTC().Format(time.RFC3339))
+	}
+	if !opts.Before.IsZero() {
+		filters = append(filters, "receivedDateTime le "+opts.Before.UTC().Format(time.RFC3339))
+	}
+
+	q := url.Values{}
+	q.Set("$select", "id,conversationId,subject,isRead,hasAttachments,bodyPreview,receivedDateTime,from,toRecipients,ccRecipients")
+	q.Set("$orderby", "receivedDateTime desc")
+	q.Set("$top", fmt.Sprintf("%d", opts.Limit))
+	if len(filters) > 0 {
+		q.Set("$filter", strings.Join(filters, " and "))
+	}
+
+	basePath := "/me/messages"
+	if opts.Folder != "" {
+		basePath = "/me/mailFolders/" + url.PathEscape(opts.Folder) + "/messages"
+	}
+	return basePath + "?" + q.Encode()
+}
+
+// GetMessage fetches a single message by its native Exchange item ID.
+// The body is always requested as HTML and converted to Markdown.
+// If rawHTML is true, the raw HTML body is returned instead.
+func GetMessage(ctx context.Context, c *Client, msgID string, rawHTML bool) (MailMessage, error) {
+	path := "/me/messages/" + url.PathEscape(msgID) +
+		"?$select=id,conversationId,subject,isRead,hasAttachments,bodyPreview,receivedDateTime,from,toRecipients,ccRecipients,body"
+
+	var raw mailMessageRaw
+	if err := c.Get(ctx, path, &raw); err != nil {
+		return MailMessage{}, fmt.Errorf("mail show: %w", err)
+	}
+
+	m := raw.toMailMessage()
+	if rawHTML {
+		// Override body with raw HTML.
+		m.Body = raw.Body.Content
+	}
+	return m, nil
+}
+
+// ListAttachments fetches only the names (not MIME bodies) of attachments for
+// a message. Returns an empty slice when hasAttachments is false.
+func ListAttachments(ctx context.Context, c *Client, msgID string) ([]MailAttachment, error) {
+	path := "/me/messages/" + url.PathEscape(msgID) + "/attachments?$select=id,name"
+
+	var resp mailAttachmentListResponse
+	if err := c.Get(ctx, path, &resp); err != nil {
+		return nil, fmt.Errorf("mail attachments: %w", err)
+	}
+	return resp.Value, nil
+}
+
+// ListThreadOptions controls the behaviour of ListThread.
+type ListThreadOptions struct {
+	ConversationID string
+	Limit          int
+	Cursor         string // raw @odata.nextLink
+}
+
+// ListThread fetches all messages in a conversation, sorted oldest → newest
+// client-side (Graph does not allow $orderby with $filter=conversationId).
+// Quote chains are stripped from each message body.
+//
+// Default limit: 50. Follows nextLink automatically up to 5 pages before
+// emitting a cursor for the caller to paginate.
+func ListThread(ctx context.Context, c *Client, opts ListThreadOptions) ([]MailMessage, string, error) {
+	if opts.Limit <= 0 {
+		opts.Limit = 50
+	}
+
+	var path string
+	if opts.Cursor != "" {
+		path = opts.Cursor
+	} else {
+		q := url.Values{}
+		q.Set("$filter", fmt.Sprintf("conversationId eq '%s'", opts.ConversationID))
+		q.Set("$select", "id,conversationId,subject,isRead,hasAttachments,bodyPreview,receivedDateTime,from,toRecipients,ccRecipients,body")
+		q.Set("$top", fmt.Sprintf("%d", opts.Limit))
+		path = "/me/messages?" + q.Encode()
+	}
+
+	var all []MailMessage
+	nextLink := ""
+
+	// Auto-follow up to 5 pages (covers virtually all real email threads).
+	for page := 0; page < 5; page++ {
+		var resp mailListResponse
+		if err := c.Get(ctx, path, &resp); err != nil {
+			return nil, "", fmt.Errorf("mail thread: %w", err)
+		}
+		for _, raw := range resp.Value {
+			m := raw.toMailMessage()
+			m.Body = stripQuotedReplies(m.Body)
+			all = append(all, m)
+		}
+		if resp.NextLink == "" {
+			break
+		}
+		if page == 4 {
+			// Emit a cursor so the caller can continue.
+			nextLink = resp.NextLink
+			break
+		}
+		path = resp.NextLink
+	}
+
+	// Sort oldest → newest client-side (Graph rejects $orderby + $filter on conversationId).
+	sort.Slice(all, func(i, j int) bool {
+		return all[i].ReceivedAt.Before(all[j].ReceivedAt)
+	})
+
+	return all, nextLink, nil
+}
+
+// SearchMessagesOptions controls the behaviour of SearchMessages.
+type SearchMessagesOptions struct {
+	Query    string
+	FromAddr string // client-side substring filter on sender address
+	Folder   string // Graph folder name, e.g. "Sent Items" (default: all)
+	Unread   bool
+	Limit    int
+}
+
+// wellKnownFolderID maps common English display names to Graph well-known
+// folder IDs. The well-known IDs work in any mailbox locale; display names
+// are locale-sensitive and will fail in non-English tenants.
+var wellKnownFolderID = map[string]string{
+	"inbox":         "inbox",
+	"sent":          "sentitems",
+	"sent items":    "sentitems",
+	"sentitems":     "sentitems",
+	"drafts":        "drafts",
+	"deleted":       "deleteditems",
+	"deleted items": "deleteditems",
+	"deleteditems":  "deleteditems",
+	"junk":          "junkemail",
+	"junk email":    "junkemail",
+	"junkemail":     "junkemail",
+	"spam":          "junkemail",
+	"outbox":        "outbox",
+	"archive":       "archive",
+}
+
+// SearchMessages searches the mailbox using the Graph $search parameter.
+// The ConsistencyLevel: eventual header is required for $search.
+func SearchMessages(ctx context.Context, c *Client, opts SearchMessagesOptions) ([]MailMessage, error) {
+	if opts.Limit <= 0 {
+		opts.Limit = 25
+	}
+
+	q := url.Values{}
+	q.Set("$search", fmt.Sprintf("%q", opts.Query))
+	q.Set("$select", "id,conversationId,subject,isRead,hasAttachments,bodyPreview,receivedDateTime,from,toRecipients,ccRecipients")
+	q.Set("$top", fmt.Sprintf("%d", opts.Limit))
+	if opts.Unread {
+		q.Set("$filter", "isRead eq false")
+	}
+
+	var basePath string
+	if opts.Folder != "" {
+		// Resolve well-known folder name (locale-independent) when possible.
+		folderID := opts.Folder
+		if wk, ok := wellKnownFolderID[strings.ToLower(opts.Folder)]; ok {
+			folderID = wk
+		}
+		basePath = fmt.Sprintf("/me/mailFolders/%s/messages", url.PathEscape(folderID))
+	} else {
+		basePath = "/me/messages"
+	}
+	path := basePath + "?" + q.Encode()
+
+	// $search requires ConsistencyLevel: eventual.
+	// We use a custom do call to inject the header.
+	var resp mailListResponse
+	if err := c.getWithConsistency(ctx, path, &resp); err != nil {
+		return nil, fmt.Errorf("mail search: %w", err)
+	}
+
+	msgs := make([]MailMessage, 0, len(resp.Value))
+	for _, raw := range resp.Value {
+		m := raw.toMailMessage()
+		// Client-side --from filter.
+		if opts.FromAddr != "" && !strings.Contains(strings.ToLower(m.From.Address), strings.ToLower(opts.FromAddr)) {
+			continue
+		}
+		msgs = append(msgs, m)
+	}
+	return msgs, nil
+}
+
+// ---------------------------------------------------------------------------
+// Formatters — plain text
+// ---------------------------------------------------------------------------
+
+const mailRuler = "────────────────────────────────────────────────────────────────────────"
+
+func readMarker(isRead bool) string {
+	if isRead {
+		return "✓"
+	}
+	return "●"
+}
+
+// FormatMailList formats a list of MailMessage objects as a plain-text listing.
+// cmdName selects the header and pagination hint command:
+// "teamscli mail sent" → "Sent Items"; anything else → "Inbox".
+// The cache is used to produce short IDs; origID uses native IDs.
+func FormatMailList(w io.Writer, msgs []MailMessage, nextLink string, cache *idcache.Cache, origID bool, opts ListMessagesOptions, cmdName string) {
+	header := "Inbox"
+	if cmdName == "teamscli mail sent" {
+		header = "Sent Items"
+	}
+	fmt.Fprintf(w, "%s · %d conversation(s)\n", header, len(msgs))
+	for _, m := range msgs {
+		fmt.Fprintf(w, "\n%s\n", mailRuler)
+		msgRef := mailRef(m.ID, origID, cache)
+		threadRef := threadRefStr(m.ConversationID, origID, cache)
+
+		marker := readMarker(m.IsRead)
+		fmt.Fprintf(w, "%s %s\n", marker, m.Subject)
+		fmt.Fprintf(w, "  %s\n", formatMailAddr(m.From))
+		ts := m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04")
+		fmt.Fprintf(w, "  %s\n", ts)
+		fmt.Fprintf(w, "  → teamscli mail show %s\n", msgRef)
+		if m.ThreadCount > 1 {
+			fmt.Fprintf(w, "  → teamscli mail thread %s\n", threadRef)
+		}
+	}
+
+	// Pagination footer.
+	if nextLink != "" {
+		fmt.Fprintf(w, "\n")
+		hint := buildMailListNextHint(opts, nextLink, cmdName)
+		fmt.Fprintf(w, "→ %s\n", hint)
+	}
+}
+
+// buildMailListNextHint reconstructs the next-page command with active flags.
+// cmdName is e.g. "teamscli mail list" or "teamscli mail sent".
+func buildMailListNextHint(opts ListMessagesOptions, cursor string, cmdName string) string {
+	var parts []string
+	parts = append(parts, cmdName)
+	if opts.Unread {
+		parts = append(parts, "--unread")
+	}
+	if !opts.Since.IsZero() {
+		parts = append(parts, "--since", opts.Since.Format("2006-01-02"))
+	}
+	if !opts.Before.IsZero() {
+		parts = append(parts, "--before", opts.Before.Format("2006-01-02"))
+	}
+	if opts.Limit > 0 && opts.Limit != 20 {
+		parts = append(parts, "--limit", fmt.Sprintf("%d", opts.Limit))
+	}
+	parts = append(parts, "--cursor", cursor)
+	return strings.Join(parts, " ")
+}
+
+// FormatMailShow formats a single message for display (non-threaded).
+// attachments is the list of attachment names (may be nil if hasAttachments=false).
+func FormatMailShow(w io.Writer, m MailMessage, attachments []MailAttachment, cache *idcache.Cache, origID bool) {
+	fmt.Fprintf(w, "%s\n", mailRuler)
+	marker := readMarker(m.IsRead)
+	fmt.Fprintf(w, "%s %s\n", marker, m.Subject)
+
+	fmt.Fprintf(w, "From:    %s\n", formatMailAddrFull(m.From))
+	if len(m.ToRecipients) > 0 {
+		fmt.Fprintf(w, "To:      %s\n", formatRecipientList(m.ToRecipients, false))
+	}
+	if len(m.CcRecipients) > 0 {
+		fmt.Fprintf(w, "Cc:      %s\n", formatRecipientList(m.CcRecipients, false))
+	}
+
+	ts := m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04:05 MST")
+	fmt.Fprintf(w, "Date:    %s\n", ts)
+
+	if m.HasAttachments {
+		fmt.Fprintf(w, "Attach:  yes (%d file(s))\n", len(attachments))
+		msgRef := mailRefBare(m.ID, origID, cache)
+		for i, a := range attachments {
+			fmt.Fprintf(w, "  → teamscli mail attachment mail:%s:%d   %s\n", msgRef, i+1, a.Name)
+		}
+	}
+	fmt.Fprintf(w, "\n%s\n", m.Body)
+
+	// Always emit thread hint — the conversation may have more messages.
+	fmt.Fprintf(w, "\n%s\n", mailRuler)
+	threadRef := threadRefStr(m.ConversationID, origID, cache)
+	fmt.Fprintf(w, "  → teamscli mail thread %s\n", threadRef)
+}
+
+// FormatMailThread formats a slice of messages as a threaded conversation.
+// Each message is numbered [N/total]. Quote chains have already been stripped
+// by ListThread.
+func FormatMailThread(w io.Writer, msgs []MailMessage, nextLink string, cache *idcache.Cache, origID bool, limit int) {
+	total := len(msgs)
+	for i, m := range msgs {
+		fmt.Fprintf(w, "%s\n", mailRuler)
+		marker := readMarker(m.IsRead)
+		fmt.Fprintf(w, "[%d/%d] %s %s\n", i+1, total, marker, m.Subject)
+		fmt.Fprintf(w, "From:    %s\n", formatMailAddrFull(m.From))
+		if len(m.ToRecipients) > 0 {
+			fmt.Fprintf(w, "To:      %s\n", formatRecipientList(m.ToRecipients, true))
+		}
+		if len(m.CcRecipients) > 0 {
+			fmt.Fprintf(w, "Cc:      %s\n", formatRecipientList(m.CcRecipients, true))
+		}
+		ts := m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04:05 MST")
+		fmt.Fprintf(w, "Date:    %s\n", ts)
+		fmt.Fprintf(w, "\n%s\n", m.Body)
+	}
+	if nextLink != "" {
+		fmt.Fprintf(w, "\n→ teamscli mail thread --cursor %s\n", nextLink)
+	}
+}
+
+// FormatMailSearch formats search results.
+func FormatMailSearch(w io.Writer, msgs []MailMessage, query string, cache *idcache.Cache, origID bool) {
+	fmt.Fprintf(w, "%d result(s) for %q:\n", len(msgs), query)
+	for _, m := range msgs {
+		fmt.Fprintf(w, "\n%s\n", mailRuler)
+		marker := readMarker(m.IsRead)
+		fmt.Fprintf(w, "%s %s\n", marker, m.Subject)
+		ts := m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04")
+		fmt.Fprintf(w, "  %s  ·  %s\n", m.From.Name, ts)
+		// Show a snippet from bodyPreview.
+		if m.BodyPreview != "" {
+			snippet := m.BodyPreview
+			if len(snippet) > 120 {
+				snippet = snippet[:120]
+			}
+			fmt.Fprintf(w, "  …%s…\n", snippet)
+		}
+		msgRef := mailRef(m.ID, origID, cache)
+		fmt.Fprintf(w, "  → teamscli mail show %s\n", msgRef)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Formatters — JSON
+// ---------------------------------------------------------------------------
+
+// MailMessageJSON is the JSON-serialisable representation of a MailMessage.
+type MailMessageJSON struct {
+	ID                   string       `json:"id"`
+	ShortID              string       `json:"short_id"`
+	ConversationID       string       `json:"conversationId"`
+	ConversationShortID  string       `json:"conversation_short_id"`
+	Subject              string       `json:"subject"`
+	From                 MailAddress  `json:"from"`
+	ToRecipients         []MailAddress `json:"toRecipients,omitempty"`
+	ReceivedDateTime     string       `json:"receivedDateTime"`
+	IsRead               bool         `json:"isRead"`
+	HasAttachments       bool         `json:"hasAttachments"`
+	BodyPreview          string       `json:"bodyPreview,omitempty"`
+	Body                 string       `json:"body,omitempty"`
+	ThreadCount          int          `json:"threadCount,omitempty"`
+}
+
+// FormatMailMessageJSON serialises one MailMessage as a JSON map.
+// includeBody: include the full body (for show/thread); otherwise bodyPreview only.
+// includeThread: include threadCount (for list).
+func FormatMailMessageJSON(m MailMessage, includeBody bool, includeThread bool) MailMessageJSON {
+	j := MailMessageJSON{
+		ID:                  m.ID,
+		ShortID:             idcache.KindedShortID(idcache.KindMail, m.ID),
+		ConversationID:      m.ConversationID,
+		ConversationShortID: idcache.KindedShortID(idcache.KindThread, m.ConversationID),
+		Subject:             m.Subject,
+		From:                m.From,
+		ToRecipients:        m.ToRecipients,
+		ReceivedDateTime:    m.ReceivedAt.UTC().Format(time.RFC3339),
+		IsRead:              m.IsRead,
+		HasAttachments:      m.HasAttachments,
+	}
+	if includeBody {
+		j.Body = m.Body
+	} else {
+		j.BodyPreview = m.BodyPreview
+	}
+	if includeThread {
+		j.ThreadCount = m.ThreadCount
+	}
+	return j
+}
+
+// WriteMailJSON serialises j to w as a single line of JSON.
+func WriteMailJSON(w io.Writer, j MailMessageJSON) error {
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(j)
+}
+
+// WritePagination writes a _pagination NDJSON trailer if nextLink is non-empty.
+func WritePagination(w io.Writer, nextLink string) error {
+	if nextLink == "" {
+		return nil
+	}
+	type pag struct {
+		Pagination struct {
+			NextCursor string `json:"next_cursor"`
+		} `json:"_pagination"`
+	}
+	var p pag
+	p.Pagination.NextCursor = nextLink
+	enc := json.NewEncoder(w)
+	enc.SetEscapeHTML(false)
+	return enc.Encode(p)
+}
+
+// UpsertMailIDs writes short IDs for both the message and its conversation
+// into the cache (best-effort; errors silently ignored).
+func UpsertMailIDs(cache *idcache.Cache, m MailMessage) {
+	if cache == nil {
+		return
+	}
+	cache.UpsertSilent(idcache.Entry{
+		ShortID:  idcache.ShortID(m.ID),
+		Kind:     idcache.KindMail,
+		NativeID: m.ID,
+		Display:  m.Subject,
+	})
+	if m.ConversationID != "" {
+		cache.UpsertSilent(idcache.Entry{
+			ShortID:  idcache.ShortID(m.ConversationID),
+			Kind:     idcache.KindThread,
+			NativeID: m.ConversationID,
+			Display:  m.Subject,
+		})
+	}
+}
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+// mailRef returns "mail:<shortOrNative>" for use in drill-down hints.
+func mailRef(nativeID string, origID bool, cache *idcache.Cache) string {
+	return "mail:" + mailRefBare(nativeID, origID, cache)
+}
+
+// mailRefBare returns just the ID portion (no "mail:" prefix).
+func mailRefBare(nativeID string, origID bool, cache *idcache.Cache) string {
+	if origID {
+		return nativeID
+	}
+	return idcache.ShortID(nativeID)
+}
+
+// threadRefStr returns "thread:<shortOrNative>" for use in drill-down hints.
+func threadRefStr(convID string, origID bool, cache *idcache.Cache) string {
+	if origID {
+		return "thread:" + convID
+	}
+	return "thread:" + idcache.ShortID(convID)
+}
+
+// formatMailAddr formats a MailAddress as "Name <address>" or just "Name".
+func formatMailAddr(a MailAddress) string {
+	if a.Address == "" {
+		return a.Name
+	}
+	return fmt.Sprintf("%s <%s>", a.Name, a.Address)
+}
+
+// formatMailAddrFull always includes the address.
+func formatMailAddrFull(a MailAddress) string {
+	return formatMailAddr(a)
+}
+
+// formatRecipientList formats a slice of recipients, collapsing to "N, M, ... (K more)"
+// when there are more than maxVisible. When compact=true, omits addresses.
+func formatRecipientList(addrs []MailAddress, compact bool) string {
+	const maxVisible = 3
+	var parts []string
+	for i, a := range addrs {
+		if i >= maxVisible {
+			parts = append(parts, fmt.Sprintf("... (%d more)", len(addrs)-maxVisible))
+			break
+		}
+		if compact {
+			parts = append(parts, a.Name)
+		} else {
+			parts = append(parts, formatMailAddr(a))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// getWithConsistency performs a GET with the ConsistencyLevel: eventual header
+// required for $search queries.
+func (c *Client) getWithConsistency(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.fullURL(path), nil)
+	if err != nil {
+		return fmt.Errorf("build request GET %s: %w", path, err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("ConsistencyLevel", "eventual")
+
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return fmt.Errorf("graph GET %s: %w", path, err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return fmt.Errorf("read response body: %w", err)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := string(raw)
+		if len(snippet) > 200 {
+			snippet = snippet[:200]
+		}
+		return &HTTPError{StatusCode: resp.StatusCode, Body: snippet}
+	}
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("decode response: %w", err)
+		}
+	}
+	return nil
+}
