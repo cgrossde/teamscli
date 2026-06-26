@@ -1,0 +1,14 @@
+{
+  "type": "EventMessage",
+  "id": "1700000000123",
+  "from": "https://chatsvcagg.teams.microsoft.com/v1/users/8:orgid:alice-uuid",
+  "imdisplayname": "Alice Smith",
+  "composetime": "2026-06-03T14:32:01.1234567Z",
+  "messagetype": "Text",
+  "conversationLink": "https://chatsvcagg.teams.microsoft.com/v1/users/ME/conversations/19:abc123@unq.gbl.spaces",
+  "content": "Hi, can you check the deploy?",
+  "clientmessageid": "msg-client-id-001",
+  "skypeeditedid": "",
+  "skypedeletedid": "",
+  "properties": {}
+}

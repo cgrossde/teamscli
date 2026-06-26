@@ -1,0 +1,14 @@
+{
+  "presence": [
+    {
+      "mri": "8:orgid:bob-uuid",
+      "availability": "Busy",
+      "activity": "InACall"
+    },
+    {
+      "mri": "8:orgid:carol-uuid",
+      "availability": "Available",
+      "activity": ""
+    }
+  ]
+}

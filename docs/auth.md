@@ -1,0 +1,385 @@
+# auth
+
+Manage Microsoft Teams authentication profiles. Each profile stores a delegated-auth credential (access token + refresh token) in the macOS Keychain under the service name `teamscli`.
+
+**First time?** Run `teamscli setup` — it authenticates and optionally installs the Claude skill in one step.
+
+**Token lifetimes:**
+- Graph access token: ~1 hour
+- Graph refresh token: ~90 days (renewed on every refresh call)
+- Plane A refresh token: ~90 days; acquired alongside Graph during `auth login`
+- Plane A access tokens (ic3, chatsvcagg, spaces, presence): ~1 hour each; derived on-demand, cached in-memory only
+
+All commands except `auth login` and `auth reauth` resolve the profile via `--profile`, falling back to the stored default, then to the single saved profile when unambiguous.
+
+---
+
+## auth login
+
+Authenticate via PKCE and save a new profile to the Keychain.
+
+### Usage
+
+```
+teamscli auth login [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | `default` (or resolved default) | Profile name to store credentials under |
+
+### Process
+
+1. Binds a local HTTP server on `127.0.0.1:3199`. Port 3199 is hardcoded — the app registration (`14d82eec-204b-4c2f-b7e8-296a70dab67e`) only permits this specific redirect URI. If another `teamscli auth login` is already in progress the bind fails immediately with a descriptive error.
+2. Launches Chrome with `--remote-debugging-port=9223` and corporate SSO certificate auto-selection (`--auto-select-certificate-for-urls` for `login.microsoftonline.com`). Uses a dedicated Chrome profile directory at `~/.config/teamscli/chrome-profile` so it does not interfere with the user's normal Chrome session. Port 9223 must be free — it is what the Plane A CDP flow (step 5a) connects to.
+3. Chrome binary search order (first match wins):
+   - `CHROME_APP` environment variable (path to the `.app` bundle or binary)
+   - `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
+   - `/Applications/Chromium.app/Contents/MacOS/Chromium`
+   - `/Applications/Brave Browser.app/Contents/MacOS/Brave Browser`
+   - `/usr/bin/google-chrome`, `/usr/bin/google-chrome-stable`
+   - `/usr/bin/chromium-browser`, `/usr/bin/chromium`
+   - Fallback: system `open` (no kill handle; user closes browser manually)
+4. Waits up to 120 seconds for the OAuth callback. On timeout, terminates Chrome and exits non-zero.
+5. Exchanges the authorization code for tokens, calls `/me` to retrieve the `userPrincipalName`, and saves the entry to the Keychain.
+5a. **Plane A PKCE flow** — attaches to the already-open Chrome window via CDP on port 9223, opens a new tab, and navigates it to the AAD authorize URL for `client_id=5e3ce6c0-2b1f-4285-8d4b-75ee78787346` (Teams web app). The SSO session from step 4 is still live, so AAD redirects silently with `prompt=none` — no second user interaction. The auth code is read from `location.hash` and exchanged for a Plane A refresh token, which is saved alongside the Graph token in the Keychain. On failure (e.g. conditional access), a warning is printed but exit code remains 0 — Graph login already succeeded. Retry with `auth reauth`.
+6. Chrome is closed. When stdout is a terminal and the background refresh daemon is not already installed, prompts: `Start background token-refresh daemon? [Y/n]`. Answering `Y` or pressing Enter installs a launchd agent (`de.chris-labs.teamscli.<profile>`) that runs `teamscli auth refresh --profile <profile>` every 45 minutes. Answer `n` to skip — the daemon can be installed later with `teamscli auth daemon start`.
+
+### Output
+
+```
+logged in as alice@example.com (profile: work) (Plane A: acquired)
+[exit:0 | 6700ms]
+```
+
+If Plane A fails:
+```
+Acquiring Plane A token (Teams internal API)...
+warning: Plane A auth failed: <reason>
+Run `teamscli auth reauth --profile work` to retry.
+logged in as alice@example.com (profile: work) (Plane A: failed — run auth reauth)
+[exit:0 | 5200ms]
+```
+
+If the daemon prompt is shown and accepted:
+```
+logged in as alice@example.com (profile: work) (Plane A: acquired)
+[exit:0 | 6700ms]
+daemon started (refreshes every 45 min) — teamscli auth daemon status
+```
+
+### Examples
+
+```sh
+# First-time login, implicit "default" profile
+teamscli auth login
+
+# Named profile for a second account
+teamscli auth login --profile personal
+
+# Override Chrome binary (e.g. Canary)
+CHROME_APP="/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary" \
+  teamscli auth login --profile work
+```
+
+---
+
+## auth reauth
+
+Delete the existing credential for a profile and run the full PKCE login flow again. Use when the refresh token has expired (~90 days) or after a password change.
+
+### Usage
+
+```
+teamscli auth reauth [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | resolved default | Profile to re-authenticate |
+
+### Process
+
+1. Deletes the existing Keychain entry for the profile (non-fatal if not found).
+2. Runs the identical PKCE flow as `auth login` — same port, same Chrome launch, same daemon prompt.
+
+### Output
+
+```
+logged in as alice@example.com (profile: work) (Plane A: acquired)
+[exit:0 | 2891ms]
+```
+
+If Plane A fails during reauth:
+```
+Acquiring Plane A token (Teams internal API)...
+warning: Plane A auth failed: <reason>
+Run `teamscli auth reauth --profile work` to retry.
+logged in as alice@example.com (profile: work) (Plane A: failed — run auth reauth)
+[exit:0 | 5200ms]
+```
+
+### Examples
+
+```sh
+teamscli auth reauth
+teamscli auth reauth --profile personal
+```
+
+---
+
+## auth status
+
+Show stored profiles with account, token expiry, and save time.
+
+### Usage
+
+```
+teamscli auth status [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | (all profiles) | Limit output to one named profile |
+
+### Output
+
+Without `--profile`, prints one block per saved profile separated by blank lines. With `--profile`, prints the single matching block.
+
+Each block:
+```
+profile: work
+account: alice@example.com
+expires: 2026-05-21 14:30 (in 47m)
+saved:   2026-05-21 13:43
+plane-a: acquired
+```
+
+When Plane A has not yet been acquired (pre-Phase-1 profile or failed `auth reauth`):
+```
+profile: work
+account: alice@example.com
+expires: 2026-05-21 14:30 (in 47m)
+saved:   2026-05-21 13:43
+plane-a: not yet acquired — run: teamscli auth reauth --profile work
+```
+
+Expiry hint:
+- `(expired)` — access token past expiry (auto-refresh still possible while refresh token is valid)
+- `(in Nm)` — less than 1 hour remaining
+- `(in Nh)` — 1 hour or more remaining
+
+Corrupt entries (Keychain item unreadable) are shown as:
+```
+profile: work
+  (corrupt — run: teamscli auth login --profile work)
+```
+
+No profiles:
+```
+no saved profiles — run: teamscli auth login
+[exit:0 | 4ms]
+```
+
+### Examples
+
+```sh
+teamscli auth status
+teamscli auth status --profile work
+```
+
+---
+
+## auth logout
+
+Remove the Keychain entry for a profile.
+
+### Usage
+
+```
+teamscli auth logout [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | resolved default | Profile to remove |
+
+### Output
+
+```
+logged out: work
+[exit:0 | 6ms]
+```
+
+Errors non-zero when no profile is specified and no default is set, or when the named profile does not exist.
+
+### Examples
+
+```sh
+teamscli auth logout
+teamscli auth logout --profile personal
+```
+
+---
+
+## auth default
+
+Get or set the default profile. When `--profile` is given, sets the default; when omitted, prints the current default.
+
+The default profile is used by every command that accepts `--profile` when the flag is not explicitly provided and exactly one profile is not the only candidate.
+
+### Usage
+
+```
+teamscli auth default [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | (omit to get) | Profile to set as default; omit to print the current default |
+
+### Output
+
+Get:
+```
+work
+[exit:0 | 3ms]
+```
+
+Set:
+```
+default profile set to: work
+[exit:0 | 4ms]
+```
+
+No default set (get):
+```
+no default set — run: teamscli auth default --profile <name>
+[exit:0 | 3ms]
+```
+
+### Examples
+
+```sh
+# Print current default
+teamscli auth default
+
+# Set default to the "work" profile
+teamscli auth default --profile work
+```
+
+---
+
+## auth refresh
+
+Force a silent token refresh using the stored refresh token. Saves the new access token back to the Keychain. Normally this is handled automatically by the background daemon or on-demand by any command that calls the Graph API, so explicit use is a debug aid.
+
+### Usage
+
+```
+teamscli auth refresh [--profile <name>]
+```
+
+### Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--profile` | resolved default | Profile to refresh |
+
+### Process
+
+1. Loads the Keychain entry for the profile.
+2. POSTs a `grant_type=refresh_token` request to `https://login.microsoftonline.com/common/oauth2/v2.0/token`.
+3. On 4xx the refresh token is considered expired — error message directs to `auth reauth`.
+4. Saves the new access token and updated expiry back to the Keychain.
+5. If the profile has a Plane A refresh token, also refreshes all four Plane A scopes (ic3, chatsvcagg, spaces, presence) via silent `grant_type=refresh_token` exchanges. Plane A failure is non-fatal — exits 0 with a diagnostic line.
+
+### Output
+```
+refreshed: work (expires 2026-05-21 15:10)
+Plane A: refreshed
+[exit:0 | 580ms]
+```
+
+On Plane A failure:
+```
+refreshed: work (expires 2026-05-21 15:10)
+Plane A refresh: Plane A token refresh failed: … — run: teamscli auth reauth --profile work
+[exit:0 | 320ms]
+```
+
+### Examples
+
+```sh
+teamscli auth refresh
+teamscli auth refresh --profile personal
+```
+
+---
+
+## Token storage
+
+All credentials are stored as generic-password items in the macOS Keychain:
+
+| Keychain field | Value |
+|---|---|
+| Service | `teamscli` |
+| Account | profile name (e.g. `work`) |
+| Password | JSON-encoded credential record |
+
+The JSON credential record contains:
+
+| Field | Description |
+|---|---|
+| `profile` | Profile name |
+| `access_token` | Bearer token for Graph API calls (~1h) |
+| `refresh_token` | Token used to obtain new access tokens (~90d) |
+| `expires_at` | RFC 3339 timestamp for access token expiry |
+| `account` | UPN/email of the signed-in user (e.g. `alice@example.com`) |
+| `saved_at` | Timestamp when the entry was last written |
+| `planea_refresh_token` | Plane A refresh token for `client_id=5e3ce6c0` (~90d); omitted when Plane A has not been acquired |
+
+A second Keychain item (`account = __index__`) stores the list of all known profile names, and a third (`account = __default__`) stores the current default profile name.
+
+---
+
+## Background daemon
+
+After `auth login` (or `auth reauth`) succeeds in a terminal session, teamscli offers to install a macOS launchd agent that keeps the access token fresh without user interaction.
+
+| Property | Value |
+|---|---|
+| launchd label | `de.chris-labs.teamscli.<profile>` |
+| Plist path | `~/Library/LaunchAgents/de.chris-labs.teamscli.<profile>.plist` |
+| Run interval | every 45 minutes |
+| Log path | `~/Library/Logs/teamscli/<profile>-refresh.log` |
+| Command | `teamscli auth refresh --profile <profile>` |
+
+Manage the daemon directly with `teamscli auth daemon start|stop|status|logs`.
+
+---
+
+## Implementation
+
+| File | Role |
+|---|---|
+| `cmd/auth.go` | Cobra subcommands: `status`, `logout`, `default`, `refresh`; Layer 1 functions `AuthStatus`, `AuthLogout`, `AuthDefault`, `AuthRefresh`, `formatEntry` |
+| `internal/graph/auth.go` | Graph PKCE flow (`Login`), token refresh (`Refresh`), `GetValidToken`; Chrome helpers `OpenWithChrome`, `FindChromeBinary`, `GenerateVerifier` (exported for Plane A reuse); `closeChromeWindow` (unexported) |
+| `internal/planea/login.go` | Plane A PKCE flow via CDP; raw WebSocket CDP client (ported from slackcli); `PlaneALogin` |
+| `internal/planea/tokens.go` | `TokenManager` — per-scope in-memory token cache, silent refresh via `planea_refresh_token` |
+| `internal/planea/skypetoken.go` | `SkypeTokenManager` — acquires and caches the SkypeToken from `api/authsvc/v1.0/authz` |
+| `internal/planea/client.go` | Plane A HTTP client; per-host header routing (Bearer scope, X-Skypetoken, X-Stratus-*) |
+| `internal/planea/me.go` | Me-snapshot fetcher/cache; bootstraps region; persists to `~/.config/teamscli/<profile>/planea-snapshot.json` |
+| `main.go` (`makeLoginRunE`) | Wires `auth login`/`auth reauth` RunE; passes Plane A flow as `whileChromeOpen` callback to `graph.Login`; handles Plane A error (non-fatal) |
+| `internal/keychain/keychain.go` | macOS Keychain read/write; `Entry` struct (gains `planea_refresh_token`); profile index; default management |
+| `internal/daemon/daemon.go` | launchd plist generation, `Install`, `Remove`, `GetStatus`, `FormatStatus` |

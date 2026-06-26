@@ -1,0 +1,16 @@
+{
+  "type": "EventMessage",
+  "id": "1700000000456",
+  "from": "https://chatsvcagg.teams.microsoft.com/v1/users/8:orgid:bob-uuid",
+  "imdisplayname": "Bob Jones",
+  "composetime": "2026-06-03T14:33:00.0000000Z",
+  "messagetype": "Text",
+  "conversationLink": "https://chatsvcagg.teams.microsoft.com/v1/users/ME/conversations/19:abc123@unq.gbl.spaces",
+  "content": "",
+  "clientmessageid": "msg-client-id-001",
+  "skypeeditedid": "",
+  "skypedeletedid": "",
+  "properties": {
+    "emotions": "[{\"key\":\"like\",\"users\":[{\"mri\":\"8:orgid:bob-uuid\",\"displayName\":\"Bob Jones\"}]}]"
+  }
+}
