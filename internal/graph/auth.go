@@ -21,12 +21,50 @@ import (
 )
 
 const (
-	clientID     = "14d82eec-204b-4c2f-b7e8-296a70dab67e" // Microsoft Graph PowerShell — PKCE public client
-	tokenURL     = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
-	authorizeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-	graphBase    = "https://graph.microsoft.com/v1.0"
-	scopes       = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
+	defaultClientID = "14d82eec-204b-4c2f-b7e8-296a70dab67e" // Microsoft Graph PowerShell — PKCE public client
+	defaultTenantID = "common"
+	defaultScopes   = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
+	graphBase       = "https://graph.microsoft.com/v1.0"
 )
+
+// OAuthConfig holds the PKCE client configuration. Callers resolve it once via
+// OAuthConfigFromEnv and pass it to Login and Refresh.
+type OAuthConfig struct {
+	ClientID     string
+	TenantID     string
+	Scopes       string
+	TokenURL     string
+	AuthorizeURL string
+}
+
+// OAuthConfigFromEnv builds an OAuthConfig from environment variables, falling
+// back to compiled-in defaults. Recognised variables:
+//
+//	TEAMSCLI_CLIENT_ID  — OAuth application (client) ID
+//	TEAMSCLI_TENANT_ID  — Azure AD tenant ID or "common"
+//	TEAMSCLI_SCOPES     — space-separated OAuth scope list
+func OAuthConfigFromEnv() OAuthConfig {
+	clientID := defaultClientID
+	if v := os.Getenv("TEAMSCLI_CLIENT_ID"); v != "" {
+		clientID = v
+	}
+	tenantID := defaultTenantID
+	if v := os.Getenv("TEAMSCLI_TENANT_ID"); v != "" {
+		tenantID = v
+	}
+	scopes := defaultScopes
+	if v := os.Getenv("TEAMSCLI_SCOPES"); v != "" {
+		scopes = v
+	}
+	base := "https://login.microsoftonline.com/" + tenantID + "/oauth2/v2.0/"
+	return OAuthConfig{
+		ClientID:     clientID,
+		TenantID:     tenantID,
+		Scopes:       scopes,
+		TokenURL:     base + "token",
+		AuthorizeURL: base + "authorize",
+	}
+}
 
 // TokenResponse is the JSON payload returned by the Microsoft token endpoint.
 type TokenResponse struct {
@@ -47,14 +85,13 @@ type TokenResponse struct {
 // but before Chrome is closed. It is intended for the Plane A CDP flow, which
 // attaches to the same Chrome instance. Its error is returned as callbackErr;
 // a non-nil callbackErr does not abort the login itself.
-func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context.Context) error) (entry keychain.Entry, loginErr error, callbackErr error) {
+func Login(ctx context.Context, cfg OAuthConfig, profile string, whileChromeOpen func(ctx context.Context) error) (entry keychain.Entry, loginErr error, callbackErr error) {
 	verifier, challenge, err := GenerateVerifier()
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("generate PKCE verifier: %w", err), nil
 	}
 
-	// Port 3199 is hardcoded: the 14d82eec app registration only allows specific
-	// redirect URIs and does not permit arbitrary ephemeral ports (AADSTS50011).
+	// Port 3199 is hardcoded: the app registration redirect URI is http://localhost:3199.
 	ln, err := net.Listen("tcp", "127.0.0.1:3199")
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("bind port 3199 for OAuth callback: %w\n(is another teamscli login already in progress?)", err), nil
@@ -62,13 +99,13 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 	redirectURI := "http://localhost:3199"
 
 	q := url.Values{}
-	q.Set("client_id", clientID)
+	q.Set("client_id", cfg.ClientID)
 	q.Set("response_type", "code")
 	q.Set("redirect_uri", redirectURI)
-	q.Set("scope", scopes)
+	q.Set("scope", cfg.Scopes)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	authURL := authorizeURL + "?" + q.Encode()
+	authURL := cfg.AuthorizeURL + "?" + q.Encode()
 
 	codeCh := make(chan string, 1)
 	srv := &http.Server{}
@@ -112,13 +149,13 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 		callbackErr = whileChromeOpen(ctx)
 	}
 
-	tok, err := postToken(url.Values{
+	tok, err := postToken(cfg.TokenURL, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {redirectURI},
-		"client_id":     {clientID},
+		"client_id":     {cfg.ClientID},
 		"code_verifier": {verifier},
-		"scope":         {scopes},
+		"scope":         {cfg.Scopes},
 	})
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("token exchange: %w", err), callbackErr
@@ -140,12 +177,12 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 
 // Refresh exchanges a refresh token for a new access token. On 4xx it returns
 // a corrective error directing the user to re-authenticate.
-func Refresh(e keychain.Entry) (keychain.Entry, error) {
-	tok, err := postToken(url.Values{
+func Refresh(cfg OAuthConfig, e keychain.Entry) (keychain.Entry, error) {
+	tok, err := postToken(cfg.TokenURL, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {e.RefreshToken},
-		"client_id":     {clientID},
-		"scope":         {scopes},
+		"client_id":     {cfg.ClientID},
+		"scope":         {cfg.Scopes},
 	})
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("refresh token expired — run: teamscli auth login --profile %s", e.Profile)
@@ -162,7 +199,7 @@ func Refresh(e keychain.Entry) (keychain.Entry, error) {
 
 // GetValidToken returns a non-expired access token for profile, refreshing
 // automatically when needed. It saves the updated entry back to the keychain.
-func GetValidToken(profile string) (string, error) {
+func GetValidToken(cfg OAuthConfig, profile string) (string, error) {
 	e, err := keychain.Load(profile)
 	if err != nil {
 		if errors.Is(err, keychain.ErrNotFound) {
@@ -175,7 +212,7 @@ func GetValidToken(profile string) (string, error) {
 		return e.AccessToken, nil
 	}
 
-	refreshed, err := Refresh(e)
+	refreshed, err := Refresh(cfg, e)
 	if err != nil {
 		return "", err
 	}
@@ -192,8 +229,8 @@ func GetValidToken(profile string) (string, error) {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// postToken POSTs form values to tokenURL and decodes the response.
-func postToken(vals url.Values) (TokenResponse, error) {
+// postToken POSTs form values to the given token endpoint and decodes the response.
+func postToken(tokenURL string, vals url.Values) (TokenResponse, error) {
 	resp, err := http.PostForm(tokenURL, vals)
 	if err != nil {
 		return TokenResponse{}, fmt.Errorf("POST token endpoint: %w", err)

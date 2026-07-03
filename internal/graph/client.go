@@ -35,9 +35,10 @@ type Client struct {
 }
 
 // NewClient creates a Client for the given profile, refreshing credentials
-// if necessary.
+// if necessary. OAuth configuration is resolved from environment variables
+// via OAuthConfigFromEnv.
 func NewClient(profile string) (*Client, error) {
-	tok, err := GetValidToken(profile)
+	tok, err := GetValidToken(OAuthConfigFromEnv(), profile)
 	if err != nil {
 		return nil, err
 	}

@@ -218,7 +218,7 @@ func AuthRefresh(profile string) (string, error) {
 		return "", err
 	}
 
-	updated, err := graph.Refresh(entry)
+	updated, err := graph.Refresh(graph.OAuthConfigFromEnv(), entry)
 	if err != nil {
 		return "", fmt.Errorf("refresh failed: %w — run: teamscli auth reauth --profile %s", err, profile)
 	}
