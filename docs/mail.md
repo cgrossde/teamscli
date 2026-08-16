@@ -1,6 +1,6 @@
 # mail
 
-Browse your Outlook inbox and sent items. Subcommands: `list`, `sent`, `show`, `thread`, `search`.
+Browse your Outlook inbox and sent items. Subcommands: `list`, `sent`, `show`, `thread`, `search`, `move`.
 
 ## Usage
 
@@ -10,6 +10,7 @@ teamscli mail sent    [--since <date>] [--before <date>] [--limit N] [--cursor <
 teamscli mail show    <ref> [--html] [--threaded] [--json] [--profile <p>]
 teamscli mail thread  <ref> [--limit N] [--cursor <url>] [--json] [--profile <p>]
 teamscli mail search  <keywords...> [--from <addr>] [--in <folder>] [--unread] [--limit N] [--json] [--profile <p>]
+teamscli mail move    <ref> --to <folder> [--json] [--orig-id] [--profile <p>]
 
 Where `<ref>` is one of:
 
@@ -84,6 +85,19 @@ No `--unread` flag — sent items are always read.
 | `--profile` | *(default profile)* | Credential profile to use |
 
 `--since` / `--before` accept: `YYYY-MM-DD`, `today`, `yesterday`, `tomorrow`, weekday names (`monday` … `sunday`), or relative offsets `Nd` / `Nw` / `Nm` / `Ny` (e.g. `7d`, `2w`).
+
+### `mail move`
+
+| Flag | Default | Description |
+|---|---|---|
+| `--to <folder>` | *(required)* | Destination folder. Accepts well-known English aliases (`inbox`, `archive`, `deleted`, `junk`, `spam`, `drafts`, `sent`) or a raw Graph folder ID. |
+| `--json` | false | Emit the moved message as a single JSON object |
+| `--orig-id` | false | Use full native IDs in the returned drill-down hint |
+| `--profile` | *(default profile)* | Credential profile to use |
+
+Well-known folder aliases are resolved locale-independently via Graph well-known IDs. For custom/user-created folders, pass the raw Graph folder ID (obtainable from `GET /me/mailFolders`).
+
+**Important:** Graph moves a message by creating a new copy in the destination and deleting the original. The message's native ID changes. The old `mail:<ref>` is immediately invalid after a successful move; use the new ref returned in the output. The local ID cache is updated automatically: the stale entry is evicted and the new ID is inserted.
 
 ## Output format
 
@@ -190,6 +204,18 @@ Approved 😊
   → teamscli mail show mail:b1c44a02
 ```
 
+### `mail move`
+
+```
+moved
+→ teamscli mail show mail:f3a1b2c4
+[exit:0 | 512ms]
+```
+
+The returned ref is the **new** short ID for the moved message. The old ref is no longer valid.
+
+With `--json`: emits a single JSON object (same schema as `mail show --json`, without `body`) and no plain-text footer.
+
 ## Quote-stripping (threaded mode)
 
 Applied only to `mail show --threaded`, `mail thread`, and the `body` field in `--json` output of those commands.
@@ -259,6 +285,24 @@ Same schema as `mail show --json` for each message, with `body` quote-stripped. 
 
 Same schema as `mail list --json` minus `threadCount`, plus `bodyPreview`.
 
+### `mail move --json`
+
+Single object (no `_pagination`). Same fields as `mail show --json` minus `body`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `id` | string | Native Exchange item ID of the **moved** (new) copy |
+| `short_id` | string | `mail:<8hex>` of the new ID |
+| `conversationId` | string | Unchanged — conversations survive a move |
+| `conversation_short_id` | string | `thread:<8hex>` |
+| `subject` | string | |
+| `from` | object | `{"name": "...", "address": "..."}` |
+| `toRecipients` | array | `[{"name": "...", "address": "..."}]` |
+| `receivedDateTime` | string | RFC3339 UTC |
+| `isRead` | bool | |
+| `hasAttachments` | bool | |
+| `bodyPreview` | string | First ~255 chars (server-side) |
+
 ## Drill-down hints
 
 | Command | Hints emitted |
@@ -268,6 +312,7 @@ Same schema as `mail list --json` minus `threadCount`, plus `bodyPreview`.
 | `mail show` with attachments | `→ teamscli mail attachment mail:<8hex>:<idx>   <filename>` |
 | `mail thread` rows | None (already inside the thread) |
 | `mail search` rows | `→ teamscli mail show mail:<8hex>` |
+| `mail move` | `→ teamscli mail show mail:<8hex>` (new ref of moved copy) |
 
 ## Attachments
 
@@ -297,10 +342,11 @@ Pass `--cursor <url>` to continue from a previous page.
 - **`$filter=conversationId eq '...'` + `$orderby`** is rejected by some tenants. `mail thread` omits `$orderby` and sorts the results client-side after fetching all pages.
 - **`$search` requires `ConsistencyLevel: eventual` header.** The client adds this header automatically for `mail search`.
 - **`--from` is a client-side filter.** Combining `$search` with `$filter=from/emailAddress/address eq 'x'` is unreliable across tenants. `--from` performs a substring match after the result set is returned from Graph.
+- **`mail move` changes the message ID.** Graph creates a new copy in the destination folder and removes the original; the native Exchange item ID is different on the returned object. The local ID cache evicts the stale entry automatically (`DeleteByNativeIDSilent`), but any short ID printed before the move is invalid afterwards.
 
 ## Required scopes
 
-`Mail.Read` — already included in the scope string at `internal/graph/auth.go`. No re-auth required for any command in this group.
+`Mail.Read` (read operations) and `Mail.ReadWrite` (move) — both included in the scope string at `internal/graph/auth.go`. Re-auth required if upgrading from a profile created before `Mail.ReadWrite` was added.
 
 ## Implementation
 
@@ -310,3 +356,4 @@ Pass `--cursor <url>` to continue from a previous page.
 - `mail thread`: `GET /me/messages?$filter=conversationId eq '<id>'&$select=...&$top=N` (no `$orderby`; sorted client-side)
 - `mail search`: `GET /me/messages?$search="<query>"&$select=...&$top=N` with `ConsistencyLevel: eventual` header
 - Attachment list (for `mail show` hints): `GET /me/messages/<id>/attachments?$select=id,name`
+- `mail move`: `POST /me/messages/<id>/move` with `{"destinationId": "<folder>"}` — well-known aliases resolved via `wellKnownFolderID` map before the request is issued

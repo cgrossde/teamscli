@@ -156,3 +156,41 @@ func TestMailSent_InvalidBefore(t *testing.T) {
 		t.Fatal("expected error for invalid --before value")
 	}
 }
+
+// ---------------------------------------------------------------------------
+// mail move — argument / flag parsing errors (fires before keychain call)
+// ---------------------------------------------------------------------------
+
+func TestMailMove_NoRef(t *testing.T) {
+	_, _, err := runMailCmd(t, "move")
+	if err == nil {
+		t.Fatal("expected error when no ref is given")
+	}
+}
+
+func TestMailMove_NoTo(t *testing.T) {
+	// mail:bcb24efb is a well-formed ref; --to is missing → must fail before keychain.
+	_, _, err := runMailCmd(t, "move", "mail:bcb24efb")
+	if err == nil {
+		t.Fatal("expected error when --to is missing")
+	}
+	if !strings.Contains(err.Error(), "--to is required") {
+		t.Errorf("unexpected error message: %v", err)
+	}
+}
+
+func TestMailMove_WrongRefKind(t *testing.T) {
+	// Long-form thread ID parses successfully as RefChat (bypasses short-ID cache lookup)
+	// but fails the kind check inside RunE, before any keychain call.
+	_, _, err := runMailCmd(t, "move", "chat:19:abcthread@thread.v2", "--to", "archive")
+	if err == nil {
+		t.Fatal("expected error for non-mail ref kind")
+	}
+}
+
+func TestMailMove_InvalidRef(t *testing.T) {
+	_, _, err := runMailCmd(t, "move", "notaref", "--to", "archive")
+	if err == nil {
+		t.Fatal("expected error for unrecognised ref")
+	}
+}
