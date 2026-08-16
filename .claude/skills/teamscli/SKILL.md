@@ -75,7 +75,8 @@ teamscli mail sent --since 3d               # sent items
 teamscli mail show mail:a1b2c3d4            # one message as Markdown
 teamscli mail thread thread:7f8e9a0b        # full conversation, quote-stripped
 teamscli mail search "release approval" --from alice@example.com
-```
+teamscli mail move mail:a1b2c3d4 --to archive   # move to Archive (new ref returned)
+teamscli mail move mail:a1b2c3d4 --to deleted   # move to Deleted Items
 
 ### Meeting transcripts
 ```sh

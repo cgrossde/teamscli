@@ -146,6 +146,21 @@ func (c *Cache) UpsertSilent(e Entry) {
 	_ = c.Upsert(e) //nolint:errcheck
 }
 
+// DeleteByNativeID removes the cache entry for the given native ID and kind.
+// Used after a Graph operation that invalidates an ID (e.g. message move).
+// Best-effort: errors are silently ignored by callers via DeleteByNativeIDSilent.
+func (c *Cache) DeleteByNativeID(nativeID string, kind Kind) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, err := c.db.Exec(`DELETE FROM id_map WHERE native_id = ? AND kind = ?`, nativeID, string(kind))
+	return err
+}
+
+// DeleteByNativeIDSilent calls DeleteByNativeID and discards any error.
+func (c *Cache) DeleteByNativeIDSilent(nativeID string, kind Kind) {
+	_ = c.DeleteByNativeID(nativeID, kind)
+}
+
 const cursorTTL = 24 * time.Hour
 
 // StoreCursor stores a raw pagination cursor URL and returns an 8-char hex short ID.

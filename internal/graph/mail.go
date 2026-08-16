@@ -388,6 +388,31 @@ func SearchMessages(ctx context.Context, c *Client, opts SearchMessagesOptions) 
 	return msgs, nil
 }
 
+// MoveMessage moves a message to a destination folder and returns the moved
+// message (Graph creates a new copy; the old message ID is no longer valid).
+//
+// destination accepts:
+//   - a well-known English alias ("inbox", "archive", "deleted", "junk", etc.)
+//   - a raw Graph folder ID (opaque Exchange string)
+//
+// The caller should discard any cached short-ID for msgID after a successful
+// move, since Graph assigns a new native ID to the moved copy.
+func MoveMessage(ctx context.Context, c *Client, msgID, destination string) (MailMessage, error) {
+	// Resolve well-known alias; fall through to raw ID if not recognised.
+	if canonical, ok := wellKnownFolderID[strings.ToLower(destination)]; ok {
+		destination = canonical
+	}
+	req := struct {
+		DestinationID string `json:"destinationId"`
+	}{DestinationID: destination}
+
+	var raw mailMessageRaw
+	if err := c.Post(ctx, "/me/messages/"+msgID+"/move", req, &raw); err != nil {
+		return MailMessage{}, fmt.Errorf("move message: %w", err)
+	}
+	return raw.toMailMessage(), nil
+}
+
 // ---------------------------------------------------------------------------
 // Formatters — plain text
 // ---------------------------------------------------------------------------

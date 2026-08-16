@@ -114,7 +114,7 @@ internal/keychain/      ← macOS Keychain: save/load/delete/list credentials
 | `client_id` | `14d82eec-204b-4c2f-b7e8-296a70dab67e` (Microsoft Graph PowerShell public client; pre-consented for delegated read scopes in most tenants — no app registration required) |
 | `redirect_uri` | `http://localhost:<ephemeral>/callback` |
 | Flow | PKCE auth-code |
-| Scopes | `Mail.Read Chat.ReadWrite ChannelMessage.Read.All Calendars.Read OnlineMeetings.Read OnlineMeetingTranscript.Read.All Presence.Read.All User.Read offline_access` |
+| Scopes | `Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access` |
 | `access_token` TTL | 1 hour |
 | `refresh_token` TTL | ~90 days |
 
@@ -252,6 +252,8 @@ Pass `--orig-id` to any command to suppress short IDs in plain-text output and u
 
 **`blob_map`** — blob metadata (URL + name) indexed by 8-hex short ID. `short_id TEXT PK`, `source TEXT` (`"image"` or `"attachment"`), `url TEXT`, `name TEXT`, `expires_at INTEGER` (Unix seconds). 30-day TTL; pruned opportunistically on each write. Populated as a side-effect by `read <message-ref>` and `history`. Accessed via `Cache.UpsertBlob(BlobMeta)` and `Cache.ResolveBlob(shortID) (BlobMeta, error)`. The actual binary bytes are stored separately in `~/.cache/teamscli/<profile>/blobs/` (managed by `internal/blobcache`); `blob_map` holds only the metadata needed to re-fetch on a cold start.
 
+**Cache mutation:** `Cache.Upsert(Entry)` / `Cache.UpsertSilent(Entry)` write or update a row. `Cache.DeleteByNativeID(nativeID, kind)` / `Cache.DeleteByNativeIDSilent(nativeID, kind)` remove a stale entry by native ID — used by `mail move` to evict the old Exchange item ID immediately after Graph assigns a new one to the moved copy.
+
 ## Package Structure
 
 ```
@@ -280,7 +282,7 @@ teamscli/
 │   ├── read_sharepoint.go          # readSharePoint: browser fetch + canonicalSharePointURL + cache reuse
 │   ├── helpers.go                  # shared cacheFor / shortRef helpers
 │   ├── pretty.go                   # ANSI rendering for --pretty (HTML→ANSI for Teams content)
-│   ├── mail.go                     # mail list/show/thread/search/attachment subcommands
+│   ├── mail.go                     # mail list/sent/show/thread/search/attachment/move subcommands
 │   ├── live.go                     # live command: Trouter WebSocket streaming, --in/--type filters
 │   ├── setup.go                    # setup wizard: auth check + interactive skill install
 │   ├── skill.go                    # installSkill / promptAndInstallSkill / uninstallSkillFile
@@ -307,7 +309,7 @@ teamscli/
 │   │   ├── activity.go             # mentions/messages/recording aggregation from recent chats
 │   │   ├── drain.go                # client-side page drain fallback for meeting chats that reject $filter
 │   │   ├── html.go                 # HTML → plaintext / ANSI for Teams chat bodies
-│   │   ├── mail.go                 # /me/messages, GetMessage, ListThread, SearchMessages; mail formatters
+│   │   ├── mail.go                 # /me/messages, GetMessage, ListThread, SearchMessages, MoveMessage; mail formatters
 │   │   ├── mail_test.go            # tests for mail formatters and pagination
 │   │   ├── markdown.go             # HTML → Markdown converter (used for email bodies)
 │   │   ├── markdown_test.go        # tests for HTMLToMarkdown

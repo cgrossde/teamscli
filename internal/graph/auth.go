@@ -25,7 +25,7 @@ const (
 	tokenURL     = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 	authorizeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 	graphBase    = "https://graph.microsoft.com/v1.0"
-	scopes       = "Mail.Read Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
+	scopes       = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
 )
 
 // TokenResponse is the JSON payload returned by the Microsoft token endpoint.

@@ -13,7 +13,7 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// NewMailCmd returns the mail command with subcommands list/show/thread/search.
+// NewMailCmd returns the mail command with subcommands list/show/thread/search/move.
 func NewMailCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mail",
@@ -27,6 +27,7 @@ func NewMailCmd() *cobra.Command {
 		newMailThreadCmd(),
 		newMailSearchCmd(),
 		newMailAttachmentCmd(),
+		newMailMoveCmd(),
 	)
 	return cmd
 }
@@ -565,6 +566,87 @@ func newMailAttachmentCmd() *cobra.Command {
 			return fmt.Errorf("mail attachment: not implemented yet — download support is deferred to a follow-up")
 		},
 	}
+}
+
+// ── move ─────────────────────────────────────────────────────────────────────
+
+func newMailMoveCmd() *cobra.Command {
+	var (
+		to      string
+		profile string
+		origID  bool
+		asJSON  bool
+	)
+	cmd := &cobra.Command{
+		Use:   "move <ref>",
+		Short: "Move a mail message to another folder",
+		Long: `Move a message to a different Outlook folder.
+
+The destination (--to) accepts well-known folder aliases or a raw Graph folder ID:
+
+  Well-known aliases: inbox, archive, deleted, junk, spam, drafts, sent
+
+Graph creates a new copy in the destination and removes the original, so the
+returned ref replaces the old one — do not reuse the source ref after a move.`,
+		Example: `  # Archive a message
+  teamscli mail move mail:44646f82 --to archive
+
+  # Move to Deleted Items
+  teamscli mail move mail:44646f82 --to deleted
+
+  # Move to a custom folder by its raw Graph folder ID
+  teamscli mail move mail:44646f82 --to AAMkAG...`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			if to == "" {
+				return fmt.Errorf("--to is required; e.g. --to archive")
+			}
+
+			if profile == "" {
+				profile, _ = keychain.ResolveDefault()
+			}
+			cache := cacheFor(profile)
+
+			r, err := graph.ParseRef(args[0], cache)
+			if err != nil {
+				return fmt.Errorf("invalid ref %q: %w", args[0], err)
+			}
+			if r.Kind != graph.RefMail {
+				return fmt.Errorf("ref must be a mail ref (mail:<id>); got kind %v", r.Kind)
+			}
+			client, err := graph.NewClient(profile)
+			if err != nil {
+				return fmt.Errorf("auth: %w; run: teamscli auth login", err)
+			}
+
+			moved, err := graph.MoveMessage(context.Background(), client, r.MailID, to)
+			if err != nil {
+				return err
+			}
+
+			// Evict the stale entry — the old native ID is dead after a move.
+			// Then write the new ID Graph assigned to the moved copy.
+			if cache != nil {
+				cache.DeleteByNativeIDSilent(r.MailID, idcache.KindMail)
+			}
+			graph.UpsertMailIDs(cache, moved)
+
+			out := c.OutOrStdout()
+			if asJSON {
+				j := graph.FormatMailMessageJSON(moved, false, false)
+				return graph.WriteMailJSON(out, j)
+			}
+
+			newRef := "mail:" + shortRef(moved.ID, origID)
+			fmt.Fprintf(out, "moved\n→ teamscli mail show %s\n", newRef)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&to, "to", "", "destination folder alias or raw folder ID (required)")
+	cmd.Flags().StringVar(&profile, "profile", "", "credential profile")
+	cmd.Flags().BoolVar(&origID, "orig-id", false, "use native IDs instead of short IDs in output hints")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "emit moved message as a JSON object")
+	return cmd
 }
 
 // ── helpers ──────────────────────────────────────────────────────────────────
