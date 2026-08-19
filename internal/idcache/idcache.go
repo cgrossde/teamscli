@@ -41,6 +41,7 @@ const (
 	KindMail    Kind = "mail"
 	KindThread  Kind = "thread"
 	KindBlob    Kind = "blob"
+	KindFolder  Kind = "folder"
 )
 
 // Entry is one row in the id_map table.
@@ -284,7 +285,7 @@ func KindedShortID(kind Kind, nativeID string) string {
 // ParseKindedShortID splits a "<kind>:<8hex>" string into its components.
 // Returns ("", "", false) if the input is not a valid kinded short ID.
 func ParseKindedShortID(s string) (Kind, string, bool) {
-	for _, k := range []Kind{KindUser, KindTeam, KindChannel, KindChat, KindMeeting} {
+	for _, k := range []Kind{KindUser, KindTeam, KindChannel, KindChat, KindMeeting, KindFolder} {
 		prefix := string(k) + ":"
 		if len(s) == len(prefix)+8 && s[:len(prefix)] == prefix {
 			bare := s[len(prefix):]

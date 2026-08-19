@@ -115,14 +115,35 @@ type mailAttachmentListResponse struct {
 	Value []MailAttachment `json:"value"`
 }
 
+// MailFolder is one Outlook mail folder from GET /me/mailFolders.
+type MailFolder struct {
+	ID               string `json:"id"`
+	DisplayName      string `json:"displayName"`
+	TotalItemCount   int    `json:"totalItemCount"`
+	UnreadItemCount  int    `json:"unreadItemCount"`
+	ChildFolderCount int    `json:"childFolderCount"`
+}
+
+type mailFolderListResponse struct {
+	Value    []MailFolder `json:"value"`
+	NextLink string       `json:"@odata.nextLink"`
+}
+
+// FolderNode is one folder plus its depth in a recursive walk (0 = top level).
+type FolderNode struct {
+	Folder MailFolder
+	Depth  int
+}
+
 // ListMessagesOptions controls the behaviour of ListMessages.
 type ListMessagesOptions struct {
-	Since  time.Time
-	Before time.Time
-	Unread bool
-	Limit  int
-	Cursor string // raw @odata.nextLink URL from a previous call
-	Folder string // Graph well-known folder ID (e.g. "sentitems"); empty = /me/messages
+	Since       time.Time
+	Before      time.Time
+	Unread      bool
+	Limit       int
+	Cursor      string // raw @odata.nextLink URL from a previous call
+	Folder      string // Graph well-known folder ID (e.g. "sentitems"); empty = /me/messages
+	FolderLabel string // presentation-only: the user's original --in token (e.g. "folder:1a2b3c4d")
 }
 
 // ListMessages fetches inbox messages, deduplicating by conversation.
@@ -312,6 +333,96 @@ func ListThread(ctx context.Context, c *Client, opts ListThreadOptions) ([]MailM
 	return all, nextLink, nil
 }
 
+// ListFolders returns the user's top-level mail folders (GET /me/mailFolders).
+// includeHidden controls the includeHiddenFolders query param.
+// Results follow @odata.nextLink up to 10 pages.
+func ListFolders(ctx context.Context, c *Client, includeHidden bool) ([]MailFolder, error) {
+	path := "/me/mailFolders?$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount&$top=100"
+	if includeHidden {
+		path += "&includeHiddenFolders=true"
+	}
+	var folders []MailFolder
+	for range 10 {
+		var resp mailFolderListResponse
+		if err := c.Get(ctx, path, &resp); err != nil {
+			return nil, fmt.Errorf("mail folders: %w", err)
+		}
+		folders = append(folders, resp.Value...)
+		if resp.NextLink == "" {
+			break
+		}
+		path = resp.NextLink
+	}
+	return folders, nil
+}
+
+// MaxWalkFolders is the cap on total folders fetched by WalkFolders.
+const MaxWalkFolders = 200
+
+// ListChildFolders returns the immediate child folders of parentID
+// (GET /me/mailFolders/{id}/childFolders). Follows @odata.nextLink up to 10 pages.
+func ListChildFolders(ctx context.Context, c *Client, parentID string, includeHidden bool) ([]MailFolder, error) {
+	path := "/me/mailFolders/" + url.PathEscape(parentID) + "/childFolders?$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount&$top=100"
+	if includeHidden {
+		path += "&includeHiddenFolders=true"
+	}
+	var folders []MailFolder
+	for range 10 {
+		var resp mailFolderListResponse
+		if err := c.Get(ctx, path, &resp); err != nil {
+			return nil, fmt.Errorf("mail child folders: %w", err)
+		}
+		folders = append(folders, resp.Value...)
+		if resp.NextLink == "" {
+			break
+		}
+		path = resp.NextLink
+	}
+	return folders, nil
+}
+
+// WalkFolders returns the full folder tree in pre-order (parent before its
+// children), each node annotated with its depth. Bounded to MaxWalkFolders
+// total folders to keep Graph calls finite. includeHidden is threaded to
+// every level.
+func WalkFolders(ctx context.Context, c *Client, includeHidden bool) ([]FolderNode, error) {
+	roots, err := ListFolders(ctx, c, includeHidden)
+	if err != nil {
+		return nil, fmt.Errorf("walk folders: %w", err)
+	}
+
+	var nodes []FolderNode
+	var visit func(f MailFolder, depth int) error
+	visit = func(f MailFolder, depth int) error {
+		nodes = append(nodes, FolderNode{Folder: f, Depth: depth})
+		if f.ChildFolderCount > 0 && len(nodes) < MaxWalkFolders {
+			children, err := ListChildFolders(ctx, c, f.ID, includeHidden)
+			if err != nil {
+				return fmt.Errorf("walk folders: %w", err)
+			}
+			for _, child := range children {
+				if len(nodes) >= MaxWalkFolders {
+					break
+				}
+				if err := visit(child, depth+1); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+
+	for _, f := range roots {
+		if len(nodes) >= MaxWalkFolders {
+			break
+		}
+		if err := visit(f, 0); err != nil {
+			return nil, err
+		}
+	}
+	return nodes, nil
+}
+
 // SearchMessagesOptions controls the behaviour of SearchMessages.
 type SearchMessagesOptions struct {
 	Query    string
@@ -339,6 +450,13 @@ var wellKnownFolderID = map[string]string{
 	"spam":          "junkemail",
 	"outbox":        "outbox",
 	"archive":       "archive",
+}
+
+// WellKnownFolderID returns the locale-independent Graph folder ID for a
+// common English folder name, and whether it was recognised.
+func WellKnownFolderID(name string) (string, bool) {
+	id, ok := wellKnownFolderID[strings.ToLower(name)]
+	return id, ok
 }
 
 // SearchMessages searches the mailbox using the Graph $search parameter.
@@ -432,7 +550,9 @@ func readMarker(isRead bool) string {
 // The cache is used to produce short IDs; origID uses native IDs.
 func FormatMailList(w io.Writer, msgs []MailMessage, nextLink string, cache *idcache.Cache, origID bool, opts ListMessagesOptions, cmdName string) {
 	header := "Inbox"
-	if cmdName == "teamscli mail sent" {
+	if opts.FolderLabel != "" {
+		header = "Folder: " + opts.FolderLabel
+	} else if cmdName == "teamscli mail sent" {
 		header = "Sent Items"
 	}
 	fmt.Fprintf(w, "%s · %d conversation(s)\n", header, len(msgs))
@@ -476,6 +596,9 @@ func buildMailListNextHint(opts ListMessagesOptions, cursor string, cmdName stri
 	}
 	if opts.Limit > 0 && opts.Limit != 20 {
 		parts = append(parts, "--limit", fmt.Sprintf("%d", opts.Limit))
+	}
+	if opts.FolderLabel != "" {
+		parts = append(parts, "--in", opts.FolderLabel)
 	}
 	parts = append(parts, "--cursor", cursor)
 	return strings.Join(parts, " ")
@@ -558,6 +681,165 @@ func FormatMailSearch(w io.Writer, msgs []MailMessage, query string, cache *idca
 		}
 		msgRef := mailRef(m.ID, origID, cache)
 		fmt.Fprintf(w, "  → teamscli mail show %s\n", msgRef)
+	}
+}
+
+// FormatMailFolders formats a list of MailFolder objects as a plain-text listing.
+// Each folder line shows name, counts, subfolder count, and its short ID inline.
+// One example hint per navigation action at the end.
+// parentLabel: when non-empty the header reads "Child folders of <parentLabel>";
+// when empty the header reads "Mail folders". cache is used to produce short IDs;
+// origID emits native IDs instead.
+func FormatMailFolders(w io.Writer, folders []MailFolder, cache *idcache.Cache, origID bool, parentLabel string) {
+	if parentLabel == "" {
+		fmt.Fprintf(w, "Mail folders · %d folder(s)\n\n", len(folders))
+	} else {
+		fmt.Fprintf(w, "Child folders of %s · %d folder(s)\n\n", parentLabel, len(folders))
+	}
+
+	// Pre-compute refs, sub strings, and column widths so (id:…) stays aligned.
+	refs := make([]string, len(folders))
+	subs := make([]string, len(folders))
+	maxTotalW, maxUnreadW, maxSubLen := 1, 1, 0
+	for i, f := range folders {
+		refs[i] = folderRef(f.ID, origID, cache)
+		if f.ChildFolderCount > 0 {
+			subs[i] = fmt.Sprintf("  %d subfolder(s)", f.ChildFolderCount)
+		}
+		if n := len(fmt.Sprintf("%d", f.TotalItemCount)); n > maxTotalW {
+			maxTotalW = n
+		}
+		if n := len(fmt.Sprintf("%d", f.UnreadItemCount)); n > maxUnreadW {
+			maxUnreadW = n
+		}
+		if len(subs[i]) > maxSubLen {
+			maxSubLen = len(subs[i])
+		}
+	}
+
+	// Table: name + counts (widths normalised) + subfolder count (padded) + aligned id.
+	for i, f := range folders {
+		fmt.Fprintf(w, "%-24s %*d total  %*d unread%-*s  (id: %s)\n",
+			f.DisplayName,
+			maxTotalW, f.TotalItemCount,
+			maxUnreadW, f.UnreadItemCount,
+			maxSubLen, subs[i],
+			refs[i])
+	}
+
+	// One drill-down example using the first folder.
+	if len(folders) > 0 {
+		fmt.Fprintf(w, "\nTo list messages in a folder:\n  → teamscli mail list --in %s  # %s\n",
+			refs[0], folders[0].DisplayName)
+	}
+
+	// Navigation examples — pick the first folder with children for the --parent example.
+	if len(folders) > 0 {
+		exampleRef, exampleName := refs[0], folders[0].DisplayName
+		for i, f := range folders {
+			if f.ChildFolderCount > 0 {
+				exampleRef, exampleName = refs[i], f.DisplayName
+				break
+			}
+		}
+		fmt.Fprintf(w, "\nTo list a folder's subfolders:\n  → teamscli mail folders --parent %s  # %s\n",
+			exampleRef, exampleName)
+		fmt.Fprintf(w, "\nTo list the entire folder tree:\n  → teamscli mail folders --recursive\n")
+	}
+}
+
+// FormatMailFolderTree renders a pre-order FolderNode slice as an ASCII tree.
+// Connectors: ├── for non-last siblings, └── for the last child, │ for
+// continuation lines. Subfolder counts and per-folder list hints are omitted.
+func FormatMailFolderTree(w io.Writer, nodes []FolderNode, cache *idcache.Cache, origID bool) {
+	fmt.Fprintf(w, "Mail folder tree · %d folder(s)\n\n", len(nodes))
+	if len(nodes) == 0 {
+		return
+	}
+
+	// For each node, determine whether it is the last child at its depth by
+	// scanning forward: a node is last if the next node at depth <= its depth
+	// has a strictly smaller depth (i.e. no more siblings follow at this level).
+	isLast := make([]bool, len(nodes))
+	for i, node := range nodes {
+		isLast[i] = true
+		for j := i + 1; j < len(nodes); j++ {
+			if nodes[j].Depth == node.Depth {
+				isLast[i] = false
+				break
+			}
+			if nodes[j].Depth < node.Depth {
+				break
+			}
+		}
+	}
+
+	// hasMore[d] tracks whether depth d still has open siblings below
+	// the current position (drives │ continuation bars).
+	hasMore := make([]bool, 64)
+
+	// prefixWidth returns the rendered character width of the tree prefix
+	// (ancestor bars + connector) for a node at the given depth/isLast.
+	// depth-0 nodes have no prefix; depth-d nodes have (d-1)*4 + 4 chars.
+	prefixWidth := func(depth int) int {
+		if depth == 0 {
+			return 0
+		}
+		return (depth-1)*4 + 4
+	}
+
+	// First pass: find max widths for name column, total count, and unread count.
+	maxNameCol, maxTotalW, maxUnreadW := 0, 1, 1
+	for _, node := range nodes {
+		f := node.Folder
+		if n := prefixWidth(node.Depth) + len(f.DisplayName); n > maxNameCol {
+			maxNameCol = n
+		}
+		if n := len(fmt.Sprintf("%d", f.TotalItemCount)); n > maxTotalW {
+			maxTotalW = n
+		}
+		if n := len(fmt.Sprintf("%d", f.UnreadItemCount)); n > maxUnreadW {
+			maxUnreadW = n
+		}
+	}
+	nameColWidth := maxNameCol + 2
+
+	// Second pass: render.
+	for i, node := range nodes {
+		f := node.Folder
+		d := node.Depth
+		ref := folderRef(f.ID, origID, cache)
+
+		hasMore[d] = !isLast[i]
+
+		var label string
+		if d == 0 {
+			label = f.DisplayName
+		} else {
+			var prefix strings.Builder
+			for lvl := 1; lvl < d; lvl++ {
+				if hasMore[lvl] {
+					prefix.WriteString("│   ")
+				} else {
+					prefix.WriteString("    ")
+				}
+			}
+			connector := "├── "
+			if isLast[i] {
+				connector = "└── "
+			}
+			label = prefix.String() + connector + f.DisplayName
+		}
+
+		fmt.Fprintf(w, "%-*s  %*d total  %*d unread  id: %s\n",
+			nameColWidth, label,
+			maxTotalW, f.TotalItemCount,
+			maxUnreadW, f.UnreadItemCount,
+			ref)
+	}
+
+	if len(nodes) == MaxWalkFolders {
+		fmt.Fprintf(w, "\n(tree truncated at %d folders)\n", MaxWalkFolders)
 	}
 }
 
@@ -678,6 +960,14 @@ func threadRefStr(convID string, origID bool, cache *idcache.Cache) string {
 		return "thread:" + convID
 	}
 	return "thread:" + idcache.ShortID(convID)
+}
+
+// folderRef returns "folder:<shortOrNative>" for drill-down hints.
+func folderRef(nativeID string, origID bool, cache *idcache.Cache) string {
+	if origID {
+		return "folder:" + nativeID
+	}
+	return "folder:" + idcache.ShortID(nativeID)
 }
 
 // formatMailAddr formats a MailAddress as "Name <address>" or just "Name".

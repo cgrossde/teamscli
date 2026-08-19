@@ -473,5 +473,292 @@ func TestWritePagination_WithNextLink(t *testing.T) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// WellKnownFolderID
+// ---------------------------------------------------------------------------
+
+func TestWellKnownFolderID_KnownSent(t *testing.T) {
+	id, ok := WellKnownFolderID("SENT")
+	if !ok {
+		t.Fatal("expected 'SENT' to be recognised")
+	}
+	if id != "sentitems" {
+		t.Errorf("expected %q; got %q", "sentitems", id)
+	}
+}
+
+func TestWellKnownFolderID_Unknown(t *testing.T) {
+	id, ok := WellKnownFolderID("nope")
+	if ok {
+		t.Errorf("expected 'nope' to be unrecognised; got id=%q", id)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FormatMailFolders
+// ---------------------------------------------------------------------------
+
+func TestFormatMailFolders_Output(t *testing.T) {
+	t.Run("top-level listing", func(t *testing.T) {
+		folders := []MailFolder{
+			{ID: "folder-native-id-001", DisplayName: "Inbox", TotalItemCount: 42, UnreadItemCount: 3},
+			{ID: "folder-native-id-002", DisplayName: "Archive", TotalItemCount: 118, UnreadItemCount: 0, ChildFolderCount: 2},
+		}
+
+		var b strings.Builder
+		FormatMailFolders(&b, folders, nil, false, "")
+		out := b.String()
+
+		if !strings.Contains(out, "Mail folders") {
+			t.Errorf("expected header; got:\n%s", out)
+		}
+		if !strings.Contains(out, "Inbox") {
+			t.Errorf("expected 'Inbox' in output; got:\n%s", out)
+		}
+		if !strings.Contains(out, "Archive") {
+			t.Errorf("expected 'Archive' in output; got:\n%s", out)
+		}
+		if !strings.Contains(out, "42") {
+			t.Errorf("expected total count 42; got:\n%s", out)
+		}
+		if !strings.Contains(out, "3") {
+			t.Errorf("expected unread count 3; got:\n%s", out)
+		}
+		if !strings.Contains(out, "→ teamscli mail list --in folder:") {
+			t.Errorf("expected drill-down hint; got:\n%s", out)
+		}
+		// Inline id on same line as folder name.
+		if !strings.Contains(out, "(id: folder:") {
+			t.Errorf("expected inline '(id: folder:...)'; got:\n%s", out)
+		}
+		// Single drill-down example present.
+		if !strings.Contains(out, "To list messages in a folder:") {
+			t.Errorf("expected hint block header; got:\n%s", out)
+		}
+		// Hint comes AFTER the table.
+		tableIdx := strings.Index(out, "Inbox")
+		hintIdx := strings.Index(out, "To list messages")
+		if tableIdx < 0 || hintIdx < 0 || hintIdx <= tableIdx {
+			t.Errorf("expected hint to appear after folder table; tableIdx=%d hintIdx=%d", tableIdx, hintIdx)
+		}
+		// Subfolder count visible for Archive (2 subfolders).
+		if !strings.Contains(out, "2 subfolder(s)") {
+			t.Errorf("expected '2 subfolder(s)' for Archive; got:\n%s", out)
+		}
+		// Navigation examples present.
+		if !strings.Contains(out, "--parent") {
+			t.Errorf("expected '--parent' example in output; got:\n%s", out)
+		}
+		if !strings.Contains(out, "--recursive") {
+			t.Errorf("expected '--recursive' example in output; got:\n%s", out)
+		}
+	})
+
+	t.Run("child listing with parentLabel", func(t *testing.T) {
+		folders := []MailFolder{
+			{ID: "folder-native-id-003", DisplayName: "2024", TotalItemCount: 10, UnreadItemCount: 0},
+		}
+		var b strings.Builder
+		FormatMailFolders(&b, folders, nil, false, "folder:1a2b3c4d")
+		out := b.String()
+		if !strings.Contains(out, "Child folders of folder:1a2b3c4d") {
+			t.Errorf("expected child header; got:\n%s", out)
+		}
+		if strings.Contains(out, "Mail folders ·") {
+			t.Errorf("expected no top-level header when parentLabel set; got:\n%s", out)
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// FormatMailList — header selection
+// ---------------------------------------------------------------------------
+
+func TestFormatMailList_Header_FolderLabel(t *testing.T) {
+	opts := ListMessagesOptions{FolderLabel: "archive"}
+	var b strings.Builder
+	FormatMailList(&b, nil, "", nil, false, opts, "teamscli mail list")
+	out := b.String()
+	if !strings.HasPrefix(out, "Folder: archive") {
+		t.Errorf("expected header 'Folder: archive'; got %q", out[:min(len(out), 30)])
+	}
+}
+
+func TestFormatMailList_Header_SentItems(t *testing.T) {
+	opts := ListMessagesOptions{}
+	var b strings.Builder
+	FormatMailList(&b, nil, "", nil, false, opts, "teamscli mail sent")
+	out := b.String()
+	if !strings.HasPrefix(out, "Sent Items") {
+		t.Errorf("expected header 'Sent Items'; got %q", out[:min(len(out), 30)])
+	}
+}
+
+func TestFormatMailList_Header_DefaultInbox(t *testing.T) {
+	opts := ListMessagesOptions{}
+	var b strings.Builder
+	FormatMailList(&b, nil, "", nil, false, opts, "teamscli mail list")
+	out := b.String()
+	if !strings.HasPrefix(out, "Inbox") {
+		t.Errorf("expected header 'Inbox'; got %q", out[:min(len(out), 20)])
+	}
+}
+
+// ---------------------------------------------------------------------------
+// buildMailListNextHint — --in flag reconstruction
+// ---------------------------------------------------------------------------
+
+func TestBuildMailListNextHint_WithFolderLabel(t *testing.T) {
+	opts := ListMessagesOptions{FolderLabel: "archive"}
+	hint := buildMailListNextHint(opts, "cursor:abcd1234", "teamscli mail list")
+	if !strings.Contains(hint, "--in archive") {
+		t.Errorf("expected '--in archive' in hint; got %q", hint)
+	}
+	if !strings.Contains(hint, "--cursor cursor:abcd1234") {
+		t.Errorf("expected '--cursor cursor:abcd1234' in hint; got %q", hint)
+	}
+}
+
+func TestBuildMailListNextHint_WithoutFolderLabel(t *testing.T) {
+	opts := ListMessagesOptions{}
+	hint := buildMailListNextHint(opts, "cursor:abcd1234", "teamscli mail list")
+	if strings.Contains(hint, "--in") {
+		t.Errorf("expected no '--in' flag when FolderLabel empty; got %q", hint)
+	}
+}
+
+// min is defined locally to avoid a Go version constraint on slices.min.
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
 // Ensure the test file compiles even if some helpers aren't used.
 var _ = fmt.Sprintf
+
+// ---------------------------------------------------------------------------
+// FormatMailFolderTree
+// ---------------------------------------------------------------------------
+
+func TestFormatMailFolderTree(t *testing.T) {
+	nodes := []FolderNode{
+		{Folder: MailFolder{ID: "folder-a", DisplayName: "Inbox", TotalItemCount: 5, UnreadItemCount: 1}, Depth: 0},
+		{Folder: MailFolder{ID: "folder-b", DisplayName: "2024", TotalItemCount: 3, UnreadItemCount: 0}, Depth: 1},
+		{Folder: MailFolder{ID: "folder-c", DisplayName: "Q1", TotalItemCount: 1, UnreadItemCount: 0}, Depth: 2},
+	}
+	var b strings.Builder
+	FormatMailFolderTree(&b, nodes, nil, false)
+	out := b.String()
+
+	if !strings.Contains(out, "Inbox") {
+		t.Errorf("expected 'Inbox' in tree; got:\n%s", out)
+	}
+	// Depth-1 node gets a connector (├── or └──).
+	if !strings.Contains(out, "── 2024") {
+		t.Errorf("expected connector + '2024'; got:\n%s", out)
+	}
+	// Depth-2 node gets a connector prefixed by ancestor continuation.
+	if !strings.Contains(out, "── Q1") {
+		t.Errorf("expected connector + 'Q1'; got:\n%s", out)
+	}
+	// Each node contains an id reference.
+	if !strings.Contains(out, "id: folder:") {
+		t.Errorf("expected 'id: folder:' in tree; got:\n%s", out)
+	}
+	// Tree mode must NOT contain subfolder count text.
+	if strings.Contains(out, "subfolder(s)") {
+		t.Errorf("expected no 'subfolder(s)' in tree mode; got:\n%s", out)
+	}
+	// 2024 is the only child of Inbox (last child) → └──
+	if !strings.Contains(out, "└── 2024") {
+		t.Errorf("expected '└── 2024' (last child connector); got:\n%s", out)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ListChildFolders
+// ---------------------------------------------------------------------------
+
+func TestListChildFolders(t *testing.T) {
+	parentID := "folder-parent-001"
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/me/mailFolders/"+parentID+"/childFolders" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"value": []map[string]any{
+				{"id": "child-001", "displayName": "Child One", "totalItemCount": 5, "unreadItemCount": 1, "childFolderCount": 0},
+				{"id": "child-002", "displayName": "Child Two", "totalItemCount": 3, "unreadItemCount": 0, "childFolderCount": 0},
+			},
+		})
+	})
+
+	c, cleanup := withTestServer(t, handler)
+	defer cleanup()
+
+	folders, err := ListChildFolders(context.Background(), c, parentID, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(folders) != 2 {
+		t.Fatalf("expected 2 folders; got %d", len(folders))
+	}
+	if folders[0].DisplayName != "Child One" {
+		t.Errorf("expected 'Child One'; got %q", folders[0].DisplayName)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// WalkFolders — pre-order verification
+// ---------------------------------------------------------------------------
+
+func TestWalkFolders_PreOrder(t *testing.T) {
+	// Topology: A (childCount=1), B (childCount=0); A has child A1 (childCount=0).
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/me/mailFolders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"id": "folder-A", "displayName": "A", "totalItemCount": 10, "unreadItemCount": 2, "childFolderCount": 1},
+					{"id": "folder-B", "displayName": "B", "totalItemCount": 5, "unreadItemCount": 0, "childFolderCount": 0},
+				},
+			})
+		case "/me/mailFolders/folder-A/childFolders":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"value": []map[string]any{
+					{"id": "folder-A1", "displayName": "A1", "totalItemCount": 3, "unreadItemCount": 1, "childFolderCount": 0},
+				},
+			})
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	c, cleanup := withTestServer(t, handler)
+	defer cleanup()
+
+	nodes, err := WalkFolders(context.Background(), c, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(nodes) != 3 {
+		t.Fatalf("expected 3 nodes; got %d: %+v", len(nodes), nodes)
+	}
+	// Pre-order: A(depth0), A1(depth1), B(depth0).
+	if nodes[0].Folder.DisplayName != "A" || nodes[0].Depth != 0 {
+		t.Errorf("node[0] expected A(depth0); got %+v", nodes[0])
+	}
+	if nodes[1].Folder.DisplayName != "A1" || nodes[1].Depth != 1 {
+		t.Errorf("node[1] expected A1(depth1); got %+v", nodes[1])
+	}
+	if nodes[2].Folder.DisplayName != "B" || nodes[2].Depth != 0 {
+		t.Errorf("node[2] expected B(depth0); got %+v", nodes[2])
+	}
+}
