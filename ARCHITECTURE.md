@@ -202,6 +202,7 @@ Every list-shaped command emits `→ teamscli read <ref>` lines so the agent can
 | `https://teams.microsoft.com/l/...` | Teams deeplink — auto-parsed to one of the Teams forms above |
 | `https://outlook.office.com/mail/inbox/id/...` | Outlook Web deeplink — auto-parsed to `mail:<id>` |
 | `blob:<8hex>` | A downloaded inline image or SharePoint attachment; resolved via the blob_map table in `ids.db` |
+| `folder:<8hex>` | A mail folder short ID. Not a `read` ref — passed as a flag value to `--in` on `mail list` or `--to` on `mail move`. Resolved via the `KindFolder` cache entry populated by `mail folders`. |
 | `https://*.sharepoint.com/...` | A SharePoint or OneDrive file; resolved via the browser-session shares-API path. Cache key is the URL with recipient/nonce query params stripped. |
 Ref parsing lives in `internal/graph/refs.go`. Deeplinks are normalised at parse time; the rest of the codebase sees only typed ref structs.
 
@@ -235,6 +236,7 @@ All output uses `<kind>:<8hex>` form — never bare hex:
 | `mail` | `mail:a1b2c3d4` | Native Exchange item ID (opaque base64 string) |
 | `thread` | `thread:7f8e9a0b` | Native Outlook conversationId (opaque base64 string) |
 | `blob` | `blob:a3f2b1c8` | `sha256("image:<objID>")[:4]` for inline images; `sha256("file:<url>")[:4]` for SharePoint attachments |
+| `folder` | `folder:a1b2c3d4` | Native Graph folder ID (opaque Exchange string) from `/me/mailFolders` |
 
 The DB is populated lazily — there is no sync command. If a short ID is not yet in the cache, the command that would have used it (e.g. `read channel:5517cd71`) returns an error directing you to run the corresponding list command first.
 
@@ -282,11 +284,12 @@ teamscli/
 │   ├── read_sharepoint.go          # readSharePoint: browser fetch + canonicalSharePointURL + cache reuse
 │   ├── helpers.go                  # shared cacheFor / shortRef helpers
 │   ├── pretty.go                   # ANSI rendering for --pretty (HTML→ANSI for Teams content)
-│   ├── mail.go                     # mail list/sent/show/thread/search/attachment/move subcommands
+│   ├── mail.go                     # mail list/sent/show/thread/search/attachment/move/folders subcommands
+│   ├── mail_folders.go             # mail folders subcommand; mailFolderJSON formatter
 │   ├── live.go                     # live command: Trouter WebSocket streaming, --in/--type filters
 │   ├── setup.go                    # setup wizard: auth check + interactive skill install
 │   ├── skill.go                    # installSkill / promptAndInstallSkill / uninstallSkillFile
-│   ├── mail_test.go                # tests for mail subcommand flag parsing and allowlist rejection
+│   ├── mail_test.go                # tests for mail subcommand flag parsing, resolveMailFolder, and allowlist rejection
 │   ├── open.go                     # open command: launch Teams/Outlook native app via open -b
 │   ├── open_test.go                # tests for URL construction and Outlook limitation notes
 │   ├── blobs_test.go               # tests for identifyMessageBlobs and readBlob error paths
@@ -471,6 +474,8 @@ Full field documentation is in each command's doc file under `docs/`. Quick refe
 | `meetings list --json` | `id`, `short_id`, `subject`, `start`, `end`, `organizer`, `joinUrl` | none |
 | `meetings recordings --json` | `url`, `displayName`, `duration`, `createdAt` | none |
 | `id --json` | `short_id`, `kind`, `native_id`, `display`, `upn`, `last_seen` | none |
+| `mail list --json` | `id`, `short_id`, `conversationId`, `conversation_short_id`, `subject`, `from`, `receivedDateTime`, `isRead`, `hasAttachments`, `bodyPreview`, `threadCount` | `_pagination` when more exist |
+| `mail folders --json` | `id`, `short_id`, `ref`, `displayName`, `totalItemCount`, `unreadItemCount`, `childFolderCount`; `depth` (omitted in default/`--parent` mode; present in `--recursive` mode) | none |
 
 ---
 

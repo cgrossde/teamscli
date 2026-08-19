@@ -28,6 +28,7 @@ func NewMailCmd() *cobra.Command {
 		newMailSearchCmd(),
 		newMailAttachmentCmd(),
 		newMailMoveCmd(),
+		newMailFoldersCmd(),
 	)
 	return cmd
 }
@@ -41,6 +42,7 @@ func newMailListCmd() *cobra.Command {
 		unread    bool
 		limit     int
 		cursor    string
+		folder    string
 		profile   string
 		asJSON    bool
 		origID    bool
@@ -94,6 +96,17 @@ expand with "teamscli mail thread <ref>".`,
 				opts.Before = t
 			}
 
+			resolvedFolder, err := resolveMailFolder(folder, cache)
+			if err != nil {
+				return err
+			}
+			if resolvedFolder != "" {
+				opts.Folder = resolvedFolder
+			}
+			if folder != "" {
+				opts.FolderLabel = folder
+			}
+
 			client, err := graph.NewClient(profile)
 			if err != nil {
 				return fmt.Errorf("auth: %w; run: teamscli auth login", err)
@@ -134,6 +147,7 @@ expand with "teamscli mail thread <ref>".`,
 	cmd.Flags().StringVar(&profile, "profile", "", "credential profile")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit NDJSON")
 	cmd.Flags().BoolVar(&origID, "orig-id", false, "use native IDs instead of short IDs in output hints")
+	cmd.Flags().StringVar(&folder, "in", "", "list messages in a specific folder (well-known alias, folder:<id>, or raw Graph folder ID; default inbox)")
 	return cmd
 }
 
@@ -582,20 +596,16 @@ func newMailMoveCmd() *cobra.Command {
 		Short: "Move a mail message to another folder",
 		Long: `Move a message to a different Outlook folder.
 
-The destination (--to) accepts well-known folder aliases or a raw Graph folder ID:
+The destination (--to) accepts well-known folder aliases, folder:<8hex> short IDs
+from "teamscli mail folders" output, or a raw Graph folder ID:
 
   Well-known aliases: inbox, archive, deleted, junk, spam, drafts, sent
+  Short IDs:          folder:<8hex>  (from "teamscli mail folders")
+  Raw Graph ID:       AAMkAG...
 
 Graph creates a new copy in the destination and removes the original, so the
 returned ref replaces the old one — do not reuse the source ref after a move.`,
-		Example: `  # Archive a message
-  teamscli mail move mail:44646f82 --to archive
-
-  # Move to Deleted Items
-  teamscli mail move mail:44646f82 --to deleted
-
-  # Move to a custom folder by its raw Graph folder ID
-  teamscli mail move mail:44646f82 --to AAMkAG...`,
+		Example: `  teamscli mail move mail:44646f82 --to archive`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			if to == "" {
@@ -614,12 +624,16 @@ returned ref replaces the old one — do not reuse the source ref after a move.`
 			if r.Kind != graph.RefMail {
 				return fmt.Errorf("ref must be a mail ref (mail:<id>); got kind %v", r.Kind)
 			}
+			resolvedTo, err := resolveMailFolder(to, cache)
+			if err != nil {
+				return err
+			}
 			client, err := graph.NewClient(profile)
 			if err != nil {
 				return fmt.Errorf("auth: %w; run: teamscli auth login", err)
 			}
 
-			moved, err := graph.MoveMessage(context.Background(), client, r.MailID, to)
+			moved, err := graph.MoveMessage(context.Background(), client, r.MailID, resolvedTo)
 			if err != nil {
 				return err
 			}
@@ -661,4 +675,41 @@ func joinArgs(args []string) string {
 		result += a
 	}
 	return result
+}
+
+// resolveMailFolder turns a --in value into a Graph folder ID.
+// Precedence: empty → "" (inbox default); well-known alias → canonical ID;
+// folder:<8hex> or bare 8hex → cache lookup (KindFolder); else pass through
+// as a raw Graph folder ID.
+func resolveMailFolder(in string, cache *idcache.Cache) (string, error) {
+	if in == "" {
+		return "", nil
+	}
+	// Well-known alias (e.g. "archive", "sent", "Sent Items").
+	if wk, ok := graph.WellKnownFolderID(strings.ToLower(in)); ok {
+		return wk, nil
+	}
+	// folder:<8hex> or bare 8hex → cache lookup.
+	bare := in
+	if kind, b, ok := idcache.ParseKindedShortID(in); ok {
+		if kind == idcache.KindFolder {
+			bare = b
+		} else {
+			// A kinded ID with a different kind (e.g. mail:XXXXXXXX) — pass through.
+			return in, nil
+		}
+	}
+	if idcache.IsShortID(bare) {
+		if cache == nil {
+			// No cache available — treat as raw passthrough.
+			return in, nil
+		}
+		entry, err := cache.Resolve(bare, idcache.KindFolder)
+		if err != nil {
+			return "", fmt.Errorf("unknown folder %q — run: teamscli mail folders", in)
+		}
+		return entry.NativeID, nil
+	}
+	// Raw Graph folder ID passthrough.
+	return in, nil
 }
