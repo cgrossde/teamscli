@@ -112,6 +112,14 @@ expand with "teamscli mail thread <ref>".`,
 				return fmt.Errorf("auth: %w; run: teamscli auth login", err)
 			}
 
+			// Fetch folder metadata (total count) when a specific folder is targeted.
+			if resolvedFolder != "" {
+				if f, err := graph.GetFolder(context.Background(), client, resolvedFolder); err == nil {
+					opts.FolderTotal = f.TotalItemCount
+				}
+				// Non-fatal: missing total is fine — we just omit it from output.
+			}
+
 			msgs, nextLink, err := graph.ListMessages(context.Background(), client, opts)
 			if err != nil {
 				return err
@@ -162,6 +170,7 @@ func mailListJSON(w io.Writer, msgs []graph.MailMessage, nextLink string, cache 
 	}
 	return graph.WritePagination(w, nextLink)
 }
+
 // ── sent ─────────────────────────────────────────────────────────────────────
 
 func newMailSentCmd() *cobra.Command {
@@ -264,7 +273,6 @@ expand with "teamscli mail thread <ref>".`,
 	cmd.Flags().BoolVar(&origID, "orig-id", false, "use native IDs instead of short IDs in output hints")
 	return cmd
 }
-
 
 // ── show ────────────────────────────────────────────────────────────────────
 
@@ -606,7 +614,7 @@ from "teamscli mail folders" output, or a raw Graph folder ID:
 Graph creates a new copy in the destination and removes the original, so the
 returned ref replaces the old one — do not reuse the source ref after a move.`,
 		Example: `  teamscli mail move mail:44646f82 --to archive`,
-		Args: cobra.ExactArgs(1),
+		Args:    cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			if to == "" {
 				return fmt.Errorf("--to is required; e.g. --to archive")
