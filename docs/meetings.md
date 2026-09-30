@@ -8,7 +8,7 @@ Browse Teams meetings sourced from your Outlook calendar and fetch transcripts f
 |---|---|
 | `meetings list` | List upcoming/recent Teams meetings from your calendar |
 | `meetings show <eventId>` | Show full details for one meeting (alias for `calendar show`) |
-| `meetings transcript <chat:chatId>` | Fetch the full speaker-attributed transcript for a recorded meeting |
+| `meetings transcript [chat:chatId]` | Fetch the full speaker-attributed transcript for the latest or an explicitly selected recording |
 | `meetings recordings <chat:chatId>` | List recording URLs from a meeting chat |
 
 ---
@@ -128,13 +128,17 @@ This subcommand is an alias for `teamscli calendar show <eventId>`. It calls `GE
 
 ```
 teamscli meetings transcript <chat:chatId> [--vtt] [--json] [--timeout N] [--chrome-profile <dir>] [--profile <name>]
+teamscli meetings transcript --recording-url <sharepoint-url> [--vtt] [--json] [--timeout N] [--chrome-profile <dir>]
 ```
 
-Fetches the full speaker-attributed transcript for a recorded Teams meeting. Provide the meeting chat ref (`chat:<chatId>`) — available from `teamscli chats list --type meeting` or from the drill-down hint on `teamscli meetings list`.
+Fetches the full speaker-attributed transcript for a recorded Teams meeting. Provide exactly one recording selector:
+
+- A meeting chat ref (`chat:<chatId>`) selects the latest completed recording found in that chat.
+- `--recording-url` selects that exact SharePoint recording. Get the URL from `teamscli meetings recordings <chat-ref> --json`; use this form for older recordings in a recurring meeting chat.
 
 ### How it works
 
-1. **Find the recording URL.** Scans the meeting chat for a `callRecordingEventMessageDetail` system message (requires `Chat.ReadWrite`). Extracts the SharePoint recording URL from `callRecordingStatus == "success"`.
+1. **Select the recording URL.** With a chat ref, scans the meeting chat for a completed `callRecordingEventMessageDetail` system message (requires `Chat.ReadWrite`). With `--recording-url`, uses the supplied SharePoint URL and skips Graph chat discovery.
 
 2. **Establish a SharePoint session.** Opens the recording URL in headless Chrome using the Chrome profile populated by `teamscli auth login` (`~/.config/teamscli/chrome-profile`). This profile carries the corporate SSO session and AAD cookies, which SharePoint accepts as authentication. No separate login is required.
 
@@ -151,13 +155,14 @@ The Microsoft Graph API exposes transcript endpoints (`/me/onlineMeetings/{id}/t
 ### Requirements
 
 - `teamscli auth login` must have been run at least once (populates `~/.config/teamscli/chrome-profile`)
-- The meeting must have been recorded and the recording marked complete (`callRecordingStatus == "success"`)
+- The selected recording must have a transcript
 - Google Chrome or Chromium must be installed
 
 ### Flags
 
 | Flag | Type | Description |
 |---|---|---|
+| `--recording-url <url>` | string | Transcribe this exact HTTPS SharePoint recording instead of discovering the latest recording from a chat ref |
 | `--vtt` | bool | Output raw VTT instead of plain text (unimplemented — `VTT` field is never populated by the browser scrape path; plain text is always returned) |
 | `--json` | bool | Emit a single JSON object with topic, recordingUrl, meetingEnd, transcript |
 | `--timeout N` | int | Browser timeout in seconds (default: 90) |
@@ -188,7 +193,7 @@ Carter, Alex: Thanks Lisa, that's a helpful framing.
 {
   "topic":        "string — meeting chat topic, or empty string",
   "recordingUrl": "string — SharePoint recording URL",
-  "meetingEnd":   "string — RFC 3339 timestamp of meeting end",
+  "meetingEnd":   "string — RFC 3339 timestamp from chat discovery; empty with --recording-url",
   "transcript":   "string — plain text with speaker labels, same as default output"
 }
 ```
@@ -236,6 +241,8 @@ url:      https://contoso-my.sharepoint.com/:v:/p/...
 
 `[N]` prefix is omitted when there is only one recording. `duration` and `displayName` are omitted when not present in the event.
 
+Pass a returned URL to `teamscli meetings transcript --recording-url <url>` to transcribe that exact recording. This avoids the latest-recording selection used by the chat-ref form.
+
 #### JSON mode (`--json`)
 
 One NDJSON object per recording:
@@ -277,6 +284,9 @@ teamscli meetings transcript chat:19:meeting_abc123@thread.v2
 
 # Transcript as JSON for downstream processing
 teamscli meetings transcript chat:19:meeting_abc123@thread.v2 --json | jq .transcript
+
+# Fetch a specific historical recording from a recurring meeting chat
+teamscli meetings transcript --recording-url 'https://contoso-my.sharepoint.com/:v:/p/alice_smith/example' --json
 # List all recordings for a meeting chat
 teamscli meetings recordings chat:46fe4bf4
 
