@@ -48,17 +48,17 @@ type MailMessage struct {
 
 // mailMessageRaw is the wire shape returned by Graph for a single message.
 type mailMessageRaw struct {
-	ID             string `json:"id"`
-	ConversationID string `json:"conversationId"`
-	Subject        string `json:"subject"`
-	IsRead         bool   `json:"isRead"`
-	HasAttachments bool   `json:"hasAttachments"`
-	BodyPreview    string `json:"bodyPreview"`
-	ReceivedDateTime string `json:"receivedDateTime"`
-	From           mailEmailAddress   `json:"from"`
-	ToRecipients   []mailEmailAddress `json:"toRecipients"`
-	CcRecipients   []mailEmailAddress `json:"ccRecipients"`
-	Body           struct {
+	ID               string             `json:"id"`
+	ConversationID   string             `json:"conversationId"`
+	Subject          string             `json:"subject"`
+	IsRead           bool               `json:"isRead"`
+	HasAttachments   bool               `json:"hasAttachments"`
+	BodyPreview      string             `json:"bodyPreview"`
+	ReceivedDateTime string             `json:"receivedDateTime"`
+	From             mailEmailAddress   `json:"from"`
+	ToRecipients     []mailEmailAddress `json:"toRecipients"`
+	CcRecipients     []mailEmailAddress `json:"ccRecipients"`
+	Body             struct {
 		ContentType string `json:"contentType"`
 		Content     string `json:"content"`
 	} `json:"body"`
@@ -144,6 +144,7 @@ type ListMessagesOptions struct {
 	Cursor      string // raw @odata.nextLink URL from a previous call
 	Folder      string // Graph well-known folder ID (e.g. "sentitems"); empty = /me/messages
 	FolderLabel string // presentation-only: the user's original --in token (e.g. "folder:1a2b3c4d")
+	FolderTotal int    // total item count in the folder; 0 = unknown (no --in, or inbox)
 }
 
 // ListMessages fetches inbox messages, deduplicating by conversation.
@@ -356,6 +357,18 @@ func ListFolders(ctx context.Context, c *Client, includeHidden bool) ([]MailFold
 	return folders, nil
 }
 
+// GetFolder fetches a single mail folder by its Graph folder ID.
+// Returns the folder's display name and item counts.
+func GetFolder(ctx context.Context, c *Client, folderID string) (MailFolder, error) {
+	path := "/me/mailFolders/" + url.PathEscape(folderID) +
+		"?$select=id,displayName,totalItemCount,unreadItemCount,childFolderCount"
+	var f MailFolder
+	if err := c.Get(ctx, path, &f); err != nil {
+		return MailFolder{}, fmt.Errorf("mail folder: %w", err)
+	}
+	return f, nil
+}
+
 // MaxWalkFolders is the cap on total folders fetched by WalkFolders.
 const MaxWalkFolders = 200
 
@@ -555,7 +568,11 @@ func FormatMailList(w io.Writer, msgs []MailMessage, nextLink string, cache *idc
 	} else if cmdName == "teamscli mail sent" {
 		header = "Sent Items"
 	}
-	fmt.Fprintf(w, "%s · %d conversation(s)\n", header, len(msgs))
+	if opts.FolderTotal > 0 {
+		fmt.Fprintf(w, "%s · showing %d of %d message(s)\n", header, len(msgs), opts.FolderTotal)
+	} else {
+		fmt.Fprintf(w, "%s · %d conversation(s)\n", header, len(msgs))
+	}
 	for _, m := range msgs {
 		fmt.Fprintf(w, "\n%s\n", mailRuler)
 		msgRef := mailRef(m.ID, origID, cache)
@@ -564,8 +581,7 @@ func FormatMailList(w io.Writer, msgs []MailMessage, nextLink string, cache *idc
 		marker := readMarker(m.IsRead)
 		fmt.Fprintf(w, "%s %s\n", marker, m.Subject)
 		fmt.Fprintf(w, "  %s\n", formatMailAddr(m.From))
-		ts := m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04")
-		fmt.Fprintf(w, "  %s\n", ts)
+		fmt.Fprintf(w, "  %s\n", m.ReceivedAt.Local().Format("Mon, 02 Jan 2006 15:04"))
 		fmt.Fprintf(w, "  → teamscli mail show %s\n", msgRef)
 		if m.ThreadCount > 1 {
 			fmt.Fprintf(w, "  → teamscli mail thread %s\n", threadRef)
@@ -574,9 +590,12 @@ func FormatMailList(w io.Writer, msgs []MailMessage, nextLink string, cache *idc
 
 	// Pagination footer.
 	if nextLink != "" {
-		fmt.Fprintf(w, "\n")
 		hint := buildMailListNextHint(opts, nextLink, cmdName)
-		fmt.Fprintf(w, "→ %s\n", hint)
+		label := "More messages available."
+		if opts.FolderTotal > 0 {
+			label = fmt.Sprintf("%d of %d messages shown — %d more available.", len(msgs), opts.FolderTotal, opts.FolderTotal-len(msgs))
+		}
+		fmt.Fprintf(w, "\n%s Fetch next page:\n→ %s\n", label, hint)
 	}
 }
 
@@ -849,19 +868,19 @@ func FormatMailFolderTree(w io.Writer, nodes []FolderNode, cache *idcache.Cache,
 
 // MailMessageJSON is the JSON-serialisable representation of a MailMessage.
 type MailMessageJSON struct {
-	ID                   string       `json:"id"`
-	ShortID              string       `json:"short_id"`
-	ConversationID       string       `json:"conversationId"`
-	ConversationShortID  string       `json:"conversation_short_id"`
-	Subject              string       `json:"subject"`
-	From                 MailAddress  `json:"from"`
-	ToRecipients         []MailAddress `json:"toRecipients,omitempty"`
-	ReceivedDateTime     string       `json:"receivedDateTime"`
-	IsRead               bool         `json:"isRead"`
-	HasAttachments       bool         `json:"hasAttachments"`
-	BodyPreview          string       `json:"bodyPreview,omitempty"`
-	Body                 string       `json:"body,omitempty"`
-	ThreadCount          int          `json:"threadCount,omitempty"`
+	ID                  string        `json:"id"`
+	ShortID             string        `json:"short_id"`
+	ConversationID      string        `json:"conversationId"`
+	ConversationShortID string        `json:"conversation_short_id"`
+	Subject             string        `json:"subject"`
+	From                MailAddress   `json:"from"`
+	ToRecipients        []MailAddress `json:"toRecipients,omitempty"`
+	ReceivedDateTime    string        `json:"receivedDateTime"`
+	IsRead              bool          `json:"isRead"`
+	HasAttachments      bool          `json:"hasAttachments"`
+	BodyPreview         string        `json:"bodyPreview,omitempty"`
+	Body                string        `json:"body,omitempty"`
+	ThreadCount         int           `json:"threadCount,omitempty"`
 }
 
 // FormatMailMessageJSON serialises one MailMessage as a JSON map.
