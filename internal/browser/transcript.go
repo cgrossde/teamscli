@@ -12,16 +12,163 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
 )
 
 const defaultProfileDir = ".config/teamscli/chrome-profile"
+
+func newChromeContext(ctx context.Context, profileDir string, headless bool) (context.Context, func(), error) {
+	if endpoint := runningChromeDebugger(profileDir); endpoint.debuggerURL != "" {
+		targetID, err := createChromeTarget(endpoint.port)
+		if err != nil {
+			return nil, nil, fmt.Errorf("opening tab in active Chrome profile: %w", err)
+		}
+		allocCtx, allocCancel := chromedp.NewRemoteAllocator(ctx, endpoint.debuggerURL, chromedp.NoModifyURL)
+		cdpCtx, cdpCancel := chromedp.NewContext(allocCtx, chromedp.WithTargetID(targetID))
+		return cdpCtx, func() {
+			cdpCancel()
+			allocCancel()
+			closeChromeTarget(endpoint.port, targetID)
+		}, nil
+	}
+
+	chromeBin, err := findChromeBinary()
+	if err != nil {
+		return nil, nil, err
+	}
+	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+		chromedp.ExecPath(chromeBin),
+		chromedp.UserDataDir(profileDir),
+		chromedp.Flag("headless", headless),
+		chromedp.Flag("no-sandbox", true),
+		chromedp.Flag("no-first-run", true),
+		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("use-mock-keychain", false),
+		chromedp.Flag("auto-select-certificate-for-urls",
+			`{"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
+		chromedp.Flag("auto-select-certificate-for-urls",
+			`{"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
+		chromedp.Flag("disable-blink-features", "AutomationControlled"),
+	)
+	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
+	cdpCtx, cdpCancel := chromedp.NewContext(allocCtx)
+	return cdpCtx, func() {
+		cdpCancel()
+		allocCancel()
+	}, nil
+}
+
+type chromeDebuggerEndpoint struct {
+	debuggerURL string
+	port        string
+}
+
+func runningChromeDebugger(profileDir string) chromeDebuggerEndpoint {
+	var ports []string
+	if data, err := os.ReadFile(filepath.Join(profileDir, "DevToolsActivePort")); err == nil {
+		if lines := strings.Split(string(data), "\n"); len(lines) > 0 {
+			ports = append(ports, strings.TrimSpace(lines[0]))
+		}
+	}
+
+	if lockTarget, err := os.Readlink(filepath.Join(profileDir, "SingletonLock")); err == nil {
+		if dash := strings.LastIndexByte(lockTarget, '-'); dash >= 0 && dash+1 < len(lockTarget) {
+			pid := lockTarget[dash+1:]
+			if command, err := exec.Command("ps", "-ww", "-p", pid, "-o", "command=").Output(); err == nil {
+				if port := remoteDebuggingPort(string(command)); port != "" {
+					ports = append(ports, port)
+				}
+			}
+		}
+	}
+
+	for _, port := range ports {
+		if debuggerURL := debuggerURLForPort(port); debuggerURL != "" {
+			return chromeDebuggerEndpoint{debuggerURL: debuggerURL, port: port}
+		}
+	}
+	return chromeDebuggerEndpoint{}
+}
+
+func remoteDebuggingPort(command string) string {
+	const prefix = "--remote-debugging-port="
+	start := strings.Index(command, prefix)
+	if start < 0 {
+		return ""
+	}
+	value := command[start+len(prefix):]
+	if end := strings.IndexAny(value, " \t\r\n"); end >= 0 {
+		value = value[:end]
+	}
+	port, err := strconv.Atoi(value)
+	if err != nil || port < 1 || port > 65535 {
+		return ""
+	}
+	return value
+}
+
+func debuggerURLForPort(port string) string {
+	client := http.Client{Timeout: time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/json/version")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+	var version struct {
+		WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&version); err != nil {
+		return ""
+	}
+	return version.WebSocketDebuggerURL
+}
+
+func createChromeTarget(port string) (target.ID, error) {
+	req, err := http.NewRequest(http.MethodPut, "http://127.0.0.1:"+port+"/json/new?about:blank", nil)
+	if err != nil {
+		return "", err
+	}
+	client := http.Client{Timeout: time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("DevTools returned HTTP %d", resp.StatusCode)
+	}
+	var page struct {
+		ID target.ID `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return "", err
+	}
+	if page.ID == "" {
+		return "", fmt.Errorf("DevTools returned an empty target ID")
+	}
+	return page.ID, nil
+}
+
+func closeChromeTarget(port string, targetID target.ID) {
+	client := http.Client{Timeout: time.Second}
+	resp, err := client.Get("http://127.0.0.1:" + port + "/json/close/" + string(targetID))
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
 
 // TranscriptResult holds the result of a transcript scrape.
 type TranscriptResult struct {
@@ -57,30 +204,10 @@ func ScrapeTranscript(ctx context.Context, recordingURL string, profileDir strin
 		profileDir = filepath.Join(home, defaultProfileDir)
 	}
 
-	chromeBin, err := findChromeBinary()
+	cdpCtx, cdpCancel, err := newChromeContext(ctx, profileDir, headless)
 	if err != nil {
 		return TranscriptResult{}, err
 	}
-
-	opts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.ExecPath(chromeBin),
-		chromedp.UserDataDir(profileDir),
-		chromedp.Flag("headless", headless),
-		chromedp.Flag("no-sandbox", true),
-		chromedp.Flag("no-first-run", true),
-		chromedp.Flag("no-default-browser-check", true),
-		chromedp.Flag("use-mock-keychain", false),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
-		chromedp.Flag("disable-blink-features", "AutomationControlled"),
-	)
-
-	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
-	defer allocCancel()
-
-	cdpCtx, cdpCancel := chromedp.NewContext(allocCtx)
 	defer cdpCancel()
 
 	var jsonBody string

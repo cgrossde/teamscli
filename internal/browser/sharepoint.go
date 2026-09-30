@@ -56,30 +56,10 @@ func FetchSharePointFile(ctx context.Context, fileURL string, profileDir string,
 		profileDir = filepath.Join(home, defaultProfileDir)
 	}
 
-	chromeBin, err := findChromeBinary()
+	cdpCtx, cdpCancel, err := newChromeContext(ctx, profileDir, headless)
 	if err != nil {
 		return SharePointFile{}, err
 	}
-
-	opts := append(chromedp.DefaultExecAllocatorOptions[:],
-		chromedp.ExecPath(chromeBin),
-		chromedp.UserDataDir(profileDir),
-		chromedp.Flag("headless", headless),
-		chromedp.Flag("no-sandbox", true),
-		chromedp.Flag("no-first-run", true),
-		chromedp.Flag("no-default-browser-check", true),
-		chromedp.Flag("use-mock-keychain", false),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
-		chromedp.Flag("disable-blink-features", "AutomationControlled"),
-	)
-
-	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
-	defer allocCancel()
-
-	cdpCtx, cdpCancel := chromedp.NewContext(allocCtx)
 	defer cdpCancel()
 
 	var raw string

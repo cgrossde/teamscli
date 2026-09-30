@@ -25,11 +25,11 @@ type MeetingRecording struct {
 
 // callRecordingEventDetail is the eventDetail shape for recording-complete system messages.
 type callRecordingEventDetail struct {
-	ODataType              string `json:"@odata.type"`
-	CallRecordingStatus    string `json:"callRecordingStatus"`
-	CallRecordingURL       string `json:"callRecordingUrl"`
-	CallRecordingName      string `json:"callRecordingDisplayName"`
-	CallRecordingDuration  string `json:"callRecordingDuration"` // ISO 8601 duration e.g. "PT52M13S"
+	ODataType             string `json:"@odata.type"`
+	CallRecordingStatus   string `json:"callRecordingStatus"`
+	CallRecordingURL      string `json:"callRecordingUrl"`
+	CallRecordingName     string `json:"callRecordingDisplayName"`
+	CallRecordingDuration string `json:"callRecordingDuration"` // ISO 8601 duration e.g. "PT52M13S"
 }
 
 // callEndedEventDetail is the eventDetail shape for call-ended system messages.
@@ -90,14 +90,15 @@ func FindMeetingRecordingURL(ctx context.Context, c *Client, chatID string) (Rec
 			if err := json.Unmarshal(m.EventDetail, &d); err != nil {
 				continue
 			}
+			if d.CallRecordingStatus != "success" || d.CallRecordingURL == "" {
+				continue
+			}
 			// Prefer a SharePoint URL (usable via browser session) over a Graph
 			// hosted-content URL (requires a Bearer token, unusable in the browser
 			// scrape path). Keep scanning if we only have a Graph URL so far.
-			if d.CallRecordingURL != "" {
-				isGraph := strings.HasPrefix(d.CallRecordingURL, "https://graph.microsoft.com")
-				if info.RecordingURL == "" || isGraph == false {
-					info.RecordingURL = d.CallRecordingURL
-				}
+			isGraph := strings.HasPrefix(d.CallRecordingURL, "https://graph.microsoft.com")
+			if info.RecordingURL == "" || !isGraph {
+				info.RecordingURL = d.CallRecordingURL
 			}
 
 		case strings.HasSuffix(typed.ODataType, "callEndedEventMessageDetail"):
@@ -181,7 +182,7 @@ func FindAllMeetingRecordings(ctx context.Context, c *Client, chatID string) ([]
 		if err := json.Unmarshal(m.EventDetail, &d); err != nil {
 			continue
 		}
-		if d.CallRecordingURL == "" {
+		if d.CallRecordingStatus != "success" || d.CallRecordingURL == "" {
 			continue
 		}
 		rec := MeetingRecording{
