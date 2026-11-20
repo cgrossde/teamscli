@@ -24,24 +24,9 @@ builds:
       - -X main.version={{.Version}}
     hooks:
       post:
-        # Signs and notarizes with the login keychain when LOCAL_SIGN_IDENTITY
-        # is set (release from a developer machine). No-op otherwise.
-        - cmd: scripts/local-sign.sh "{{ .Path }}"
-
-notarize:
-  macos:
-    # CI path: sign and notarize from secrets. Mandatory for releases, so
-    # missing or empty secrets fail the build. Skipped for snapshots and when
-    # scripts/local-sign.sh already signed the binaries.
-    - enabled: '{{ if (envOrDefault "LOCAL_SIGN_IDENTITY" "") }}false{{ else }}{{ not .IsSnapshot }}{{ end }}'
-      sign:
-        certificate: "{{.Env.MACOS_SIGN_P12}}"
-        password: "{{.Env.MACOS_SIGN_PASSWORD}}"
-      notarize:
-        issuer_id: "{{.Env.MACOS_NOTARY_ISSUER_ID}}"
-        key_id: "{{.Env.MACOS_NOTARY_KEY_ID}}"
-        key: "{{.Env.MACOS_NOTARY_KEY}}"
-        wait: true
+        # Signs and notarizes with the Developer ID identity in the login
+        # keychain. Mandatory for releases; skipped for snapshot builds.
+        - cmd: scripts/local-sign.sh "{{ .Path }}" "{{ .IsSnapshot }}"
 
 archives:
   - formats: [tar.gz]
@@ -50,8 +35,8 @@ archives:
     files:
       - none*
 
-# This repository is private. goreleaser only builds, signs and packages
-# (always run with --skip=publish); scripts/publish-release.sh uploads the
+# This repository is private. Releases are cut locally: goreleaser only builds,
+# signs and packages (always run with --skip=publish); scripts/publish-release.sh uploads the
 # archives to the public cgrossde/Releases repository and updates the cask.
 release:
   disable: true
