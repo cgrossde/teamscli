@@ -8,15 +8,21 @@
 #   NOTARY_KEY_PATH      path to the App Store Connect API key (.p8)
 #   NOTARY_KEY_ID        its key ID
 #   NOTARY_ISSUER_ID     its issuer ID
+# Unset values come from ~/.config/apple-release.env (override the path with
+# APPLE_RELEASE_ENV); LOCAL_SIGN_IDENTITY falls back to its DEVELOPER_ID.
 set -euo pipefail
 
 [ "${2:-false}" = "true" ] && exit 0
+env_file="${APPLE_RELEASE_ENV:-$HOME/.config/apple-release.env}"
+# shellcheck source=/dev/null
+[ -f "$env_file" ] && source "$env_file"
+LOCAL_SIGN_IDENTITY="${LOCAL_SIGN_IDENTITY:-${DEVELOPER_ID:-}}"
 : "${LOCAL_SIGN_IDENTITY:?LOCAL_SIGN_IDENTITY not set - refusing to build an unsigned release}"
 
 bin="$1"
 : "${NOTARY_KEY_PATH:?NOTARY_KEY_PATH not set}"
 : "${NOTARY_KEY_ID:?NOTARY_KEY_ID not set}"
-: "${NOTARY_ISSUER_ID:?NOTARY_ISSUER_ID not set}"
+: "${NOTARY_ISSUER_ID:?NOTARY_ISSUER_ID not set (fill it in $env_file)}"
 
 codesign --force --options runtime --timestamp --sign "$LOCAL_SIGN_IDENTITY" "$bin"
 codesign --verify --strict "$bin"
