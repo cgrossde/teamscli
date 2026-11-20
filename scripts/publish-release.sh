@@ -22,7 +22,8 @@ archives=(dist/*.tar.gz)
 checksums=(dist/*checksums.txt)
 [ "${#checksums[@]}" -eq 1 ] || { echo "expected one checksums file in dist/" >&2; exit 1; }
 [ -f "$cask" ] || { echo "$cask missing" >&2; exit 1; }
-grep -q "releases/download/${release_tag}/" "$cask" || { echo "cask does not point at ${release_tag}" >&2; exit 1; }
+grep -q "${RELEASES_REPO}/releases/download/${NAME}-v" "$cask" || { echo "cask does not point at ${RELEASES_REPO}" >&2; exit 1; }
+grep -q "version \"${tag#v}\"" "$cask" || { echo "cask version is not ${tag#v}" >&2; exit 1; }
 
 gh release create "$release_tag" --repo "$RELEASES_REPO" \
   --title "${NAME} ${tag}" \
@@ -41,6 +42,8 @@ git -C "$tap" add "Casks/${NAME}.rb"
 if git -C "$tap" diff --cached --quiet; then
   echo "cask unchanged"
 else
+  git -C "$tap" config user.name >/dev/null || git -C "$tap" config user.name "release-bot"
+  git -C "$tap" config user.email >/dev/null || git -C "$tap" config user.email "release-bot@users.noreply.github.com"
   git -C "$tap" commit -q -m "${NAME} ${tag}"
   git -C "$tap" -c credential.helper= -c credential.helper='!gh auth git-credential' push -q origin HEAD:main
 fi

@@ -105,3 +105,11 @@ Use fictional placeholders only:
 | Short IDs | `chat:ec6c3175`, `user:c94894b7` (fabricated 8-hex) |
 | GitHub URLs in examples | `https://github.com/example-org/example-repo` |
 
+
+## Releasing
+
+This repository is private. Binaries are published to the public `cgrossde/Releases` repository (tag `teamscli-v<version>`) and installed with `brew install cgrossde/tap/teamscli`.
+
+- **CI:** push a tag `v<version>`. `.github/workflows/release.yml` runs `goreleaser release --clean --skip=publish` (build, sign, notarize, package), then `scripts/publish-release.sh` (upload archives, update the cask). Secrets: `MACOS_SIGN_P12`, `MACOS_SIGN_PASSWORD`, `MACOS_NOTARY_ISSUER_ID`, `MACOS_NOTARY_KEY_ID`, `MACOS_NOTARY_KEY`, `RELEASES_TOKEN`.
+- **Local:** set `LOCAL_SIGN_IDENTITY`, `NOTARY_KEY_PATH`, `NOTARY_KEY_ID`, `NOTARY_ISSUER_ID`, tag, then run the same two commands. `scripts/local-sign.sh` signs with the login keychain instead of the CI secrets.
+- goreleaser never publishes here (`release.disable: true`, changelog disabled): commit messages and source must not reach the public repo. Archives contain the binary only.
