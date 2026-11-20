@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # goreleaser build hook: sign and notarize one binary with a Developer ID
-# identity from the login keychain. Used for releases cut on a developer
-# machine; CI signs through the notarize block in .goreleaser.yml instead.
+# identity from the login keychain. Releases are cut on a developer machine.
 #
-# Does nothing unless LOCAL_SIGN_IDENTITY is set. Also needs:
-#   NOTARY_KEY_PATH   path to the App Store Connect API key (.p8)
-#   NOTARY_KEY_ID     its key ID
-#   NOTARY_ISSUER_ID  its issuer ID
+# Usage: local-sign.sh <binary> <is-snapshot>
+# Snapshot builds are left unsigned. Release builds need:
+#   LOCAL_SIGN_IDENTITY  "Developer ID Application: ..." identity name
+#   NOTARY_KEY_PATH      path to the App Store Connect API key (.p8)
+#   NOTARY_KEY_ID        its key ID
+#   NOTARY_ISSUER_ID     its issuer ID
 set -euo pipefail
 
-[ -n "${LOCAL_SIGN_IDENTITY:-}" ] || exit 0
+[ "${2:-false}" = "true" ] && exit 0
+: "${LOCAL_SIGN_IDENTITY:?LOCAL_SIGN_IDENTITY not set - refusing to build an unsigned release}"
 
 bin="$1"
 : "${NOTARY_KEY_PATH:?NOTARY_KEY_PATH not set}"
