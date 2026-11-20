@@ -1,0 +1,76 @@
+version: 2
+
+project_name: teamscli
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - main: .
+    binary: teamscli
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    ldflags:
+      - -s -w
+      - -X main.version={{.Version}}
+    hooks:
+      post:
+        # Signs and notarizes with the login keychain when LOCAL_SIGN_IDENTITY
+        # is set (release from a developer machine). No-op otherwise.
+        - cmd: scripts/local-sign.sh "{{ .Path }}"
+
+notarize:
+  macos:
+    # CI path: sign and notarize from secrets. Mandatory for releases, so
+    # missing or empty secrets fail the build. Skipped for snapshots and when
+    # scripts/local-sign.sh already signed the binaries.
+    - enabled: '{{ if (envOrDefault "LOCAL_SIGN_IDENTITY" "") }}false{{ else }}{{ not .IsSnapshot }}{{ end }}'
+      sign:
+        certificate: "{{.Env.MACOS_SIGN_P12}}"
+        password: "{{.Env.MACOS_SIGN_PASSWORD}}"
+      notarize:
+        issuer_id: "{{.Env.MACOS_NOTARY_ISSUER_ID}}"
+        key_id: "{{.Env.MACOS_NOTARY_KEY_ID}}"
+        key: "{{.Env.MACOS_NOTARY_KEY}}"
+        wait: true
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Os }}_{{ .Arch }}"
+    # Closed source: ship the binary only, no README or docs.
+    files:
+      - none*
+
+# This repository is private. goreleaser only builds, signs and packages
+# (always run with --skip=publish); scripts/publish-release.sh uploads the
+# archives to the public cgrossde/Releases repository and updates the cask.
+release:
+  disable: true
+
+homebrew_casks:
+  - name: teamscli
+    binaries:
+      - teamscli
+    skip_upload: true
+    repository:
+      owner: cgrossde
+      name: homebrew-tap
+      branch: main
+    directory: Casks
+    url:
+      template: "https://github.com/cgrossde/Releases/releases/download/teamscli-{{ .Tag }}/{{ .ArtifactName }}"
+    homepage: "https://github.com/cgrossde/Releases"
+    description: "Microsoft Teams and Outlook from the command-line"
+
+# Commit messages of a private repository must not reach public release notes.
+changelog:
+  disable: true
