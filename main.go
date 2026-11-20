@@ -29,6 +29,9 @@ var skillMD []byte
 // recognises it and does not print again.
 var errAlreadyPresented = errors.New("already presented")
 
+// version is set at link time by goreleaser (-X main.version=...).
+var version = "dev"
+
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -76,6 +79,7 @@ func buildRoot(stdout, stderr io.Writer) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "teamscli",
 		Short:         "Microsoft Teams CLI for LLM agents",
+		Version:       version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
