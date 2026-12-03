@@ -3,8 +3,10 @@ package sharepoint
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync/atomic"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,7 +18,7 @@ func TestTenantHostFromURL(t *testing.T) {
 	}{
 		{"https://contoso.sharepoint.com/sites/proj/doc.pdf", "contoso.sharepoint.com"},
 		{"https://CONTOSO.SharePoint.COM/doc", "contoso.sharepoint.com"},
-		{"https://example.com/file", ""},
+		{"https://contoso.com/file", ""},
 		{"http://contoso.sharepoint.com/file", ""},
 		{"not-a-url", ""},
 		{"https://contoso.sharepoint.com", "contoso.sharepoint.com"},
@@ -30,18 +32,26 @@ func TestTenantHostFromURL(t *testing.T) {
 	}
 }
 
-func TestErrInvalidGrant_Wrapping(t *testing.T) {
-	// Ensure errors.Is works for wrapped ErrInvalidGrant.
-	wrapped := fmt.Errorf("%w: profile=%q (run: teamscli auth reauth)", ErrInvalidGrant, "test")
-	if !errors.Is(wrapped, ErrInvalidGrant) {
-		t.Error("errors.Is failed for wrapped ErrInvalidGrant")
+func TestPostSharePointToken_InvalidGrant(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte(`{"error":"invalid_grant","error_codes":[70008],"error_description":"AADSTS70008: expired"}`))
+	}))
+	defer ts.Close()
+	orig := spTokenURL
+	spTokenURL = ts.URL
+	t.Cleanup(func() { spTokenURL = orig })
+
+	_, err := postSharePointToken(context.Background(), "work", url.Values{})
+	if !errors.Is(err, ErrInvalidGrant) {
+		t.Fatalf("got %v, want ErrInvalidGrant", err)
+	}
+	if !strings.Contains(err.Error(), "--profile work") {
+		t.Errorf("error should name the profile: %v", err)
 	}
 }
 
 func TestGetToken_CacheHit_NoNetworkCall(t *testing.T) {
-	var callCount atomic.Int32
-	_ = callCount // the TokenManager won't call postSharePointToken for cache hits
-
 	tm := NewTokenManager("__noprofile__")
 	// Pre-populate the cache with a valid token.
 	tm.cache["contoso.sharepoint.com"] = cachedToken{

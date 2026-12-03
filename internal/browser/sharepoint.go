@@ -21,13 +21,14 @@ import (
 	"fmt"
 	"mime"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/chromedp"
+
+	"github.com/cgrossde/teamscli/internal/chrome"
 )
 
 // SharePointFile is the result of a SharePoint sharing-URL fetch.
@@ -49,14 +50,16 @@ const MaxSharePointBytes = 150 * 1024 * 1024
 // PowerPoint-sized files on a slow link.
 func FetchSharePointFile(ctx context.Context, fileURL string, profileDir string, headless bool) (SharePointFile, error) {
 	if profileDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return SharePointFile{}, fmt.Errorf("locating home directory: %w", err)
-		}
-		profileDir = filepath.Join(home, defaultProfileDir)
+		profileDir = chrome.ProfileDir()
 	}
 
-	cdpCtx, cdpCancel, err := newChromeContext(ctx, profileDir, headless)
+	unlock, err := chrome.Lock(ctx, nil)
+	if err != nil {
+		return SharePointFile{}, err
+	}
+	defer unlock()
+
+	cdpCtx, cdpCancel, err := NewChromeContext(ctx, profileDir, headless)
 	if err != nil {
 		return SharePointFile{}, err
 	}

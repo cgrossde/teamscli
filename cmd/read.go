@@ -3,8 +3,10 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -55,32 +57,32 @@ func NewReadCmd() *cobra.Command {
 			ctx := context.Background()
 			w := cmd.OutOrStdout()
 
-		switch r.Kind {
-		case graph.RefChat:
-			return readChat(ctx, c, w, r, asJSON, cache, origID)
-		case graph.RefChatMessage:
-			return readChatMessage(ctx, c, w, r, asJSON, pretty, origID, cache, profile)
-		case graph.RefChannel:
-			return readChannel(w, r, asJSON, origID)
-		case graph.RefChannelMessage:
-			return readChannelMessage(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
-		case graph.RefChannelReply:
-			return readChannelReply(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
-		case graph.RefEvent:
-			return readEvent(ctx, c, w, r, asJSON, showBody, cache, origID)
-		case graph.RefUser:
-			return readUser(ctx, c, w, r, asJSON, cache, origID, profile)
-		case graph.RefMail:
-			return readMail(ctx, c, w, r, asJSON, origID, cache)
-		case graph.RefMailThread:
-			return readMailThread(ctx, c, w, r, asJSON, origID, cache)
-		case graph.RefBlob:
-			return readBlob(ctx, w, r, asJSON, profile, outPath)
-		case graph.RefSharePoint:
-			return readSharePoint(ctx, w, r, asJSON, profile, outPath)
-		default:
-			return fmt.Errorf("unsupported ref kind")
-		}
+			switch r.Kind {
+			case graph.RefChat:
+				return readChat(ctx, c, w, r, asJSON, cache, origID)
+			case graph.RefChatMessage:
+				return readChatMessage(ctx, c, w, r, asJSON, pretty, origID, cache, profile)
+			case graph.RefChannel:
+				return readChannel(w, r, asJSON, origID)
+			case graph.RefChannelMessage:
+				return readChannelMessage(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
+			case graph.RefChannelReply:
+				return readChannelReply(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
+			case graph.RefEvent:
+				return readEvent(ctx, c, w, r, asJSON, showBody, cache, origID)
+			case graph.RefUser:
+				return readUser(ctx, c, w, r, asJSON, cache, origID, profile)
+			case graph.RefMail:
+				return readMail(ctx, c, w, r, asJSON, origID, cache)
+			case graph.RefMailThread:
+				return readMailThread(ctx, c, w, r, asJSON, origID, cache)
+			case graph.RefBlob:
+				return readBlob(ctx, w, r, asJSON, profile, outPath)
+			case graph.RefSharePoint:
+				return readSharePoint(ctx, w, r, asJSON, profile, outPath)
+			default:
+				return fmt.Errorf("unsupported ref kind")
+			}
 		},
 	}
 
@@ -384,18 +386,29 @@ func readUser(ctx context.Context, c *graph.Client, w io.Writer, r graph.Ref, as
 	// Attempt Plane A enrichment; failures are non-fatal.
 	var prof planea.ShortProfile
 	var org []planea.OrgChartEntry
-	var planeAHint string
+	var planeAErr error
 
 	pc := planea.NewClient(profile)
 	sm := planea.NewSnapshotManager(profile, pc)
-	if snap, snapErr := sm.Get(ctx); snapErr == nil && snap.Region != "" {
-		prof, _ = planea.FetchShortProfile(ctx, pc, snap.Region, r.UserID)
-
+	snap, snapErr := sm.Get(ctx)
+	if snapErr != nil {
+		planeAErr = snapErr
+	} else if snap.Region != "" {
+		var err error
+		prof, err = planea.FetchShortProfile(ctx, pc, snap.Region, r.UserID)
+		if err != nil && !errors.Is(err, planea.ErrNotFound) {
+			planeAErr = err
+		}
+	}
+	if planeAErr == nil && snap.Region != "" {
 		mri := prof.MRI
 		if mri == "" {
 			mri = "8:orgid:" + u.ID
 		}
-		org, _ = planea.FetchOrgChart(ctx, pc, snap.Region, mri)
+		var err error
+		if org, err = planea.FetchOrgChart(ctx, pc, snap.Region, mri); err != nil {
+			planeAErr = err
+		}
 
 		// Remove peers (same-level colleagues) and the subject user themselves.
 		// The endpoint returns the entire team context: managers (managerLevel >= 1),
@@ -427,19 +440,23 @@ func readUser(ctx context.Context, c *graph.Client, w io.Writer, r graph.Ref, as
 				})
 			}
 		}
-	} else if snapErr != nil {
-		planeAHint = fmt.Sprintf("run: teamscli auth reauth --profile %s  (unlocks org chart, title, department)", profile)
 	}
 
 	if asJSON {
+		if planeAErr != nil {
+			slog.Warn("read user: Plane A unavailable; showing Graph fields only", "err", planeAErr)
+		}
 		return renderUserJSON(w, u, prof, org)
 	}
-	renderUserText(w, u, prof, org, origID, planeAHint)
+	if planeAErr != nil {
+		fmt.Fprintf(w, "[stderr] read user: Plane A unavailable (%v); showing Graph fields only (no org chart, title, department)\n", planeAErr)
+	}
+	renderUserText(w, u, prof, org, origID)
 	return nil
 }
 
 // renderUserText writes plain-text user output.
-func renderUserText(w io.Writer, u graph.User, prof planea.ShortProfile, org []planea.OrgChartEntry, origID bool, planeAHint string) {
+func renderUserText(w io.Writer, u graph.User, prof planea.ShortProfile, org []planea.OrgChartEntry, origID bool) {
 	const labelWidth = 12
 	field := func(label, value string) {
 		if value != "" {
@@ -538,9 +555,6 @@ func renderUserText(w io.Writer, u graph.User, prof planea.ShortProfile, org []p
 		}
 	}
 
-	if planeAHint != "" {
-		fmt.Fprintf(w, "note: %s\n", planeAHint)
-	}
 	fmt.Fprintf(w, "    → teamscli read user:%s\n", shortRef(u.ID, origID))
 }
 

@@ -14,75 +14,75 @@ import (
 // Canonical placeholder set — no real tenant data appears anywhere in this file.
 var (
 	testUser = graph.User{
-		ID:                "00000000-0000-0000-0000-00000000aaaa",
-		DisplayName:       "Doe, Jane",
-		UserPrincipalName: "jane.doe@example.com",
-		Mail:              "jane.doe@example.com",
+		ID:                "11112222-3333-4444-5555-666677778888",
+		DisplayName:       "Alice Smith",
+		UserPrincipalName: "alice.smith@contoso.com",
+		Mail:              "alice.smith@contoso.com",
 		JobTitle:          "Example Title",
 	}
 
 	testProf = planea.ShortProfile{
-		UserPrincipalName: "jane.doe@example.com",
-		Email:             "jane.doe@example.com",
-		DisplayName:       "Doe, Jane",
-		GivenName:         "Jane",
-		Surname:           "Doe",
+		UserPrincipalName: "alice.smith@contoso.com",
+		Email:             "alice.smith@contoso.com",
+		DisplayName:       "Alice Smith",
+		GivenName:         "Alice",
+		Surname:           "Smith",
 		JobTitle:          "Example Title",
 		Department:        "Example Department",
 		UserLocation:      "BLDG, ROOM",
-		CompanyName:       "Example Corp",
-		MRI:               "8:orgid:00000000-0000-0000-0000-00000000aaaa",
-		ObjectID:          "00000000-0000-0000-0000-00000000aaaa",
+		CompanyName:       "Contoso",
+		MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+		ObjectID:          "11112222-3333-4444-5555-666677778888",
 	}
 
 	testOrg = []planea.OrgChartEntry{
 		// Direct reports (ManagerLevel == 0) — sorted first by FetchOrgChart.
 		{
-			DisplayName:       "Lin, Alex",
-			UserPrincipalName: "alex.lin@example.com",
-			Email:             "alex.lin@example.com",
+			DisplayName:       "Carol Chen",
+			UserPrincipalName: "carol.chen@contoso.com",
+			Email:             "carol.chen@contoso.com",
 			JobTitle:          "Example Title",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-00000000cccc",
-			ObjectID:          "00000000-0000-0000-0000-00000000cccc",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+			ObjectID:          "11112222-3333-4444-5555-666677778888",
 			ManagerLevel:      0,
 		},
 		{
-			DisplayName:       "Kim, Sam",
-			UserPrincipalName: "sam.kim@example.com",
-			Email:             "sam.kim@example.com",
+			DisplayName:       "Bob Jones",
+			UserPrincipalName: "bob.jones@contoso.com",
+			Email:             "bob.jones@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-00000000dddd",
-			ObjectID:          "00000000-0000-0000-0000-00000000dddd",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+			ObjectID:          "11112222-3333-4444-5555-666677778888",
 			ManagerLevel:      0,
 		},
 		// Manager chain (level >= 1).
 		{
-			DisplayName:       "Roe, Richard",
-			UserPrincipalName: "richard.roe@example.com",
-			Email:             "richard.roe@example.com",
+			DisplayName:       "Bob Jones",
+			UserPrincipalName: "bob.jones@contoso.com",
+			Email:             "bob.jones@contoso.com",
 			JobTitle:          "Example Title",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-00000000bbbb",
-			ObjectID:          "00000000-0000-0000-0000-00000000bbbb",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+			ObjectID:          "11112222-3333-4444-5555-666677778888",
 			ManagerLevel:      1,
 		},
 		{
-			DisplayName:       "Roe, Richard Sr",
-			UserPrincipalName: "richard.roe.sr@example.com",
-			Email:             "richard.roe.sr@example.com",
+			DisplayName:       "Carol Chen",
+			UserPrincipalName: "carol.chen@contoso.com",
+			Email:             "carol.chen@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-00000000eeee",
-			ObjectID:          "00000000-0000-0000-0000-00000000eeee",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+			ObjectID:          "11112222-3333-4444-5555-666677778888",
 			ManagerLevel:      2,
 		},
 		{
-			DisplayName:       "Roe, Richard II",
-			UserPrincipalName: "richard.roe.ii@example.com",
-			Email:             "richard.roe.ii@example.com",
+			DisplayName:       "Alice Smith",
+			UserPrincipalName: "alice.smith@contoso.com",
+			Email:             "alice.smith@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-00000000ffff",
-			ObjectID:          "00000000-0000-0000-0000-00000000ffff",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
+			ObjectID:          "11112222-3333-4444-5555-666677778888",
 			ManagerLevel:      3,
 		},
 	}
@@ -90,31 +90,31 @@ var (
 
 func TestRenderUserText_FullProfile(t *testing.T) {
 	var buf bytes.Buffer
-	renderUserText(&buf, testUser, testProf, testOrg, false, "")
+	renderUserText(&buf, testUser, testProf, testOrg, false)
 	out := buf.String()
 
 	// Basic profile fields must be present.
-	mustContain(t, out, "Name:        Doe, Jane")
-	mustContain(t, out, "UPN:         jane.doe@example.com")
+	mustContain(t, out, "Name:        Alice Smith")
+	mustContain(t, out, "UPN:         alice.smith@contoso.com")
 	mustContain(t, out, "Department:  Example Department")
 	mustContain(t, out, "Office:      BLDG, ROOM")
-	mustContain(t, out, "Company:     Example Corp")
-	mustContain(t, out, "MRI:         8:orgid:00000000-0000-0000-0000-00000000aaaa")
+	mustContain(t, out, "Company:     Contoso")
+	mustContain(t, out, "MRI:         8:orgid:00000000-0000-0000-0000-000000000001")
 
 	// Manager chain header and entries.
 	// testOrg has levels 1, 2, 3 → maxLevel=3 → dist: 1→L2, 2→L1, 3→Board.
 	mustContain(t, out, "Manager chain (closest first):")
 	mustContain(t, out, "Board:")
-	mustContain(t, out, "richard.roe.ii@example.com") // level 3 = Board
+	mustContain(t, out, "alice.smith@contoso.com") // level 3 = Board
 	mustContain(t, out, "L1:")
-	mustContain(t, out, "richard.roe.sr@example.com") // level 2 = L1
+	mustContain(t, out, "carol.chen@contoso.com") // level 2 = L1
 	mustContain(t, out, "L2:")
-	mustContain(t, out, "richard.roe@example.com")    // level 1 = L2
+	mustContain(t, out, "bob.jones@contoso.com") // level 1 = L2
 
 	// Direct reports section.
 	mustContain(t, out, "Direct reports (2):")
-	mustContain(t, out, "alex.lin@example.com")
-	mustContain(t, out, "sam.kim@example.com")
+	mustContain(t, out, "carol.chen@contoso.com")
+	mustContain(t, out, "bob.jones@contoso.com")
 
 	// Drill-down hint (short ID form).
 	mustContain(t, out, "→ teamscli read user:")
@@ -122,7 +122,7 @@ func TestRenderUserText_FullProfile(t *testing.T) {
 
 func TestRenderUserText_NoOrgChart(t *testing.T) {
 	var buf bytes.Buffer
-	renderUserText(&buf, testUser, testProf, nil, false, "")
+	renderUserText(&buf, testUser, testProf, nil, false)
 	out := buf.String()
 
 	// Profile fields still present.
@@ -169,7 +169,7 @@ func TestRenderUserJSON_FullProfile(t *testing.T) {
 	// Plane A scalars.
 	assertStringKey(t, m, "department", "Example Department")
 	assertStringKey(t, m, "officeLocation", "BLDG, ROOM")
-	assertStringKey(t, m, "companyName", "Example Corp")
+	assertStringKey(t, m, "companyName", "Contoso")
 
 	// manager_chain: at least manager_chain[0].level == 1, [1].level == 2.
 	var chain []map[string]json.RawMessage

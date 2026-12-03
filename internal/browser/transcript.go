@@ -23,11 +23,15 @@ import (
 	"github.com/chromedp/cdproto/runtime"
 	"github.com/chromedp/cdproto/target"
 	"github.com/chromedp/chromedp"
+
+	"github.com/cgrossde/teamscli/internal/chrome"
 )
 
-const defaultProfileDir = ".config/teamscli/chrome-profile"
-
-func newChromeContext(ctx context.Context, profileDir string, headless bool) (context.Context, func(), error) {
+// NewChromeContext returns a chromedp context on profileDir. It opens a tab in
+// a Chrome already running on that profile (Chrome allows one instance per
+// profile directory) or else launches one with the shared teamscli switches.
+// Callers must hold chrome.Lock.
+func NewChromeContext(ctx context.Context, profileDir string, headless bool) (context.Context, func(), error) {
 	if endpoint := runningChromeDebugger(profileDir); endpoint.debuggerURL != "" {
 		targetID, err := createChromeTarget(endpoint.port)
 		if err != nil {
@@ -42,7 +46,7 @@ func newChromeContext(ctx context.Context, profileDir string, headless bool) (co
 		}, nil
 	}
 
-	chromeBin, err := findChromeBinary()
+	chromeBin, err := chrome.FindBinary()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -51,15 +55,37 @@ func newChromeContext(ctx context.Context, profileDir string, headless bool) (co
 		chromedp.UserDataDir(profileDir),
 		chromedp.Flag("headless", headless),
 		chromedp.Flag("no-sandbox", true),
-		chromedp.Flag("no-first-run", true),
-		chromedp.Flag("no-default-browser-check", true),
+		// false omits the switch; chromedp's default would enable the mock keychain.
 		chromedp.Flag("use-mock-keychain", false),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
-		chromedp.Flag("auto-select-certificate-for-urls",
-			`{"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 	)
+	// chromedp keeps one value per flag name, so the repeated
+	// certificate-pattern switch is appended to the command line directly.
+	var certArgs []string
+	for _, s := range chrome.Switches() {
+		switch {
+		case s.Name == chrome.AutoSelectCertificate:
+			certArgs = append(certArgs, s.Arg())
+		case s.Name == "use-mock-keychain":
+			// A false chromedp flag removes its default true switch. Passing
+			// the string "false" would leave the mock-keychain switch present.
+			opts = append(opts, chromedp.Flag(s.Name, false))
+		case s.Value == "":
+			opts = append(opts, chromedp.Flag(s.Name, true))
+		default:
+			opts = append(opts, chromedp.Flag(s.Name, s.Value))
+		}
+	}
+	opts = append(opts, chromedp.ModifyCmdFunc(func(cmd *exec.Cmd) {
+		// NewExecAllocator appends about:blank after rendering flags.
+		// Keep repeated switches before that first URL.
+		last := len(cmd.Args) - 1
+		args := make([]string, 0, len(cmd.Args)+len(certArgs))
+		args = append(args, cmd.Args[:last]...)
+		args = append(args, certArgs...)
+		args = append(args, cmd.Args[last])
+		cmd.Args = args
+	}))
 	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
 	cdpCtx, cdpCancel := chromedp.NewContext(allocCtx)
 	return cdpCtx, func() {
@@ -197,14 +223,16 @@ type TranscriptResult struct {
 // The context deadline governs total execution; 60s is sufficient.
 func ScrapeTranscript(ctx context.Context, recordingURL string, profileDir string, headless bool) (TranscriptResult, error) {
 	if profileDir == "" {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return TranscriptResult{}, fmt.Errorf("locating home directory: %w", err)
-		}
-		profileDir = filepath.Join(home, defaultProfileDir)
+		profileDir = chrome.ProfileDir()
 	}
 
-	cdpCtx, cdpCancel, err := newChromeContext(ctx, profileDir, headless)
+	unlock, err := chrome.Lock(ctx, nil)
+	if err != nil {
+		return TranscriptResult{}, err
+	}
+	defer unlock()
+
+	cdpCtx, cdpCancel, err := NewChromeContext(ctx, profileDir, headless)
 	if err != nil {
 		return TranscriptResult{}, err
 	}
@@ -423,31 +451,4 @@ func waitForText(ctx context.Context, text string, timeout time.Duration) error 
 			return err
 		}
 	}
-}
-
-// ── Chrome discovery ──────────────────────────────────────────────────────────
-
-// findChromeBinary returns the path to the first Chrome/Chromium binary found.
-// Mirrors internal/graph/auth.go's findChromeBinary to avoid a circular import.
-func findChromeBinary() (string, error) {
-	if p := os.Getenv("CHROME_APP"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	candidates := []string{
-		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-		"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-		"/usr/bin/google-chrome",
-		"/usr/bin/google-chrome-stable",
-		"/usr/bin/chromium-browser",
-		"/usr/bin/chromium",
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
-	}
-	return "", fmt.Errorf("no Chrome or Chromium binary found; install Google Chrome or set CHROME_APP=/path/to/binary")
 }

@@ -5,37 +5,29 @@ package sharepoint
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cgrossde/teamscli/internal/graph"
 	"github.com/cgrossde/teamscli/internal/keychain"
 )
 
 const (
 	tokenExpiryMargin       = 5 * time.Minute
 	graphPowerShellClientID = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
-	spTokenURL              = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 )
+
+// spTokenURL is a var so tests can point it at an httptest server.
+var spTokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 
 // ErrInvalidGrant is returned when the SharePoint token exchange fails due to
 // an invalid or expired refresh token.
 var ErrInvalidGrant = errors.New("SharePoint token exchange failed; reauth required")
-
-// tokenResponse is the JSON payload from the token endpoint.
-type tokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int    `json:"expires_in"`
-	Error        string `json:"error,omitempty"`
-	ErrorDesc    string `json:"error_description,omitempty"`
-}
 
 type cachedToken struct {
 	value     string
@@ -69,18 +61,29 @@ func (m *TokenManager) GetToken(ctx context.Context, tenantHost string) (string,
 		}
 	}
 
-	e, err := keychain.Load(m.profile)
-	if err != nil {
-		return "", fmt.Errorf("sharepoint: load keychain for profile %q: %w", m.profile, err)
-	}
-
 	scope := "https://" + tenantHost + "/.default offline_access"
 
-	tok, err := postSharePointToken(ctx, url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {e.RefreshToken},
-		"client_id":     {graphPowerShellClientID},
-		"scope":         {scope},
+	var tok graph.TokenResponse
+	err := keychain.WithLock(m.profile, func() error {
+		e, err := keychain.Load(m.profile)
+		if err != nil {
+			return fmt.Errorf("sharepoint: load keychain for profile %q: %w", m.profile, err)
+		}
+		tok, err = postSharePointToken(ctx, m.profile, url.Values{
+			"grant_type":    {"refresh_token"},
+			"refresh_token": {e.RefreshToken},
+			"client_id":     {graphPowerShellClientID},
+			"scope":         {scope},
+		})
+		if err != nil {
+			return err
+		}
+		// Persist any rotated refresh token (best-effort).
+		if tok.RefreshToken != "" && tok.RefreshToken != e.RefreshToken {
+			e.RefreshToken = tok.RefreshToken
+			_ = keychain.Save(e)
+		}
+		return nil
 	})
 	if err != nil {
 		return "", err
@@ -88,13 +91,6 @@ func (m *TokenManager) GetToken(ctx context.Context, tenantHost string) (string,
 
 	expiry := time.Now().Add(time.Duration(tok.ExpiresIn)*time.Second - tokenExpiryMargin)
 	m.cache[tenantHost] = cachedToken{value: tok.AccessToken, expiresAt: expiry}
-
-	// Persist any rotated refresh token (best-effort).
-	if tok.RefreshToken != "" && tok.RefreshToken != e.RefreshToken {
-		e.RefreshToken = tok.RefreshToken
-		_ = keychain.Save(e)
-	}
-
 	return tok.AccessToken, nil
 }
 
@@ -113,48 +109,30 @@ func TenantHostFromURL(rawURL string) string {
 }
 
 // postSharePointToken calls the token endpoint with the given form values.
-func postSharePointToken(ctx context.Context, vals url.Values) (tokenResponse, error) {
+func postSharePointToken(ctx context.Context, profile string, vals url.Values) (graph.TokenResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, graph.TokenTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, spTokenURL,
 		strings.NewReader(vals.Encode()))
 	if err != nil {
-		return tokenResponse{}, fmt.Errorf("build SharePoint token request: %w", err)
+		return graph.TokenResponse{}, fmt.Errorf("build SharePoint token request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return tokenResponse{}, fmt.Errorf("POST SharePoint token endpoint: %w", err)
+		return graph.TokenResponse{}, fmt.Errorf("POST SharePoint token endpoint: %w", err)
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	tok, err := graph.DecodeTokenResponse(resp)
 	if err != nil {
-		return tokenResponse{}, fmt.Errorf("read SharePoint token response: %w", err)
-	}
-
-	var tok tokenResponse
-	if err := json.Unmarshal(body, &tok); err != nil {
-		return tokenResponse{}, fmt.Errorf("decode SharePoint token response: %w", err)
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		if strings.Contains(tok.Error, "invalid_grant") || strings.Contains(string(body), "invalid_grant") {
-			return tokenResponse{}, fmt.Errorf("%w: profile=%q (run: teamscli auth reauth --profile %s)",
-				ErrInvalidGrant, "", "")
+		var te *graph.TokenError
+		if errors.As(err, &te) && te.Code == "invalid_grant" {
+			return graph.TokenResponse{}, fmt.Errorf("%w: profile=%q (run: teamscli auth reauth --profile %s)",
+				ErrInvalidGrant, profile, profile)
 		}
-		snippet := string(body)
-		if len(snippet) > 300 {
-			snippet = snippet[:300]
-		}
-		return tokenResponse{}, fmt.Errorf("SharePoint token endpoint: HTTP %d: %s", resp.StatusCode, snippet)
+		return graph.TokenResponse{}, fmt.Errorf("SharePoint token: %w", err)
 	}
-
-	if tok.Error != "" {
-		if strings.Contains(tok.Error, "invalid_grant") {
-			return tokenResponse{}, fmt.Errorf("%w: (run: teamscli auth reauth)", ErrInvalidGrant)
-		}
-		return tokenResponse{}, fmt.Errorf("SharePoint token: %s: %s", tok.Error, tok.ErrorDesc)
-	}
-
 	return tok, nil
 }

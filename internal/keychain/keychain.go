@@ -15,12 +15,17 @@
 package keychain
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/cgrossde/teamscli/internal/filelock"
 )
 
 // serviceName is the Keychain service label for all items teamscli stores.
@@ -43,9 +48,26 @@ type Entry struct {
 	SavedAt time.Time `json:"saved_at"`
 
 	// Plane A credentials — added by the second PKCE flow in auth login.
-	// PlaneARefreshToken is the only Plane A field that is persisted.
 	// Access tokens are derived at runtime by TokenManager and stay in memory.
 	PlaneARefreshToken string `json:"planea_refresh_token,omitempty"`
+	// PlaneAAcquiredAt is when PlaneARefreshToken came from an authorization-code
+	// exchange. AAD caps the token's life at 24 h from that moment; rotating it
+	// on refresh does not extend it, so rotation must not update this field.
+	PlaneAAcquiredAt time.Time `json:"planea_acquired_at,omitzero"`
+}
+
+// WithLock runs fn while holding the profile's keychain lock. Every
+// read-modify-write of an Entry (Load, change, Save) must run inside it so
+// concurrent teamscli processes do not overwrite each other's tokens.
+// Code holding this lock must never wait for the Chrome lock.
+func WithLock(profile string, fn func() error) error {
+	path := filepath.Join(os.Getenv("HOME"), ".config", "teamscli", profile, "keychain.lock")
+	unlock, err := filelock.Lock(context.Background(), path, nil)
+	if err != nil {
+		return fmt.Errorf("keychain lock for profile %q: %w", profile, err)
+	}
+	defer unlock()
+	return fn()
 }
 
 // ErrNotFound is returned when no credential exists for the requested profile.

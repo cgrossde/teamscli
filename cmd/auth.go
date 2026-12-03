@@ -132,7 +132,7 @@ func AuthStatus(profile string) (string, error) {
 			}
 			return "", err
 		}
-		return formatEntry(e), nil
+		return formatEntry(e, planea.NeedsInteractive(e.Profile), time.Now()), nil
 	}
 
 	entries, corrupt, err := keychain.List()
@@ -148,7 +148,7 @@ func AuthStatus(profile string) (string, error) {
 		if i > 0 {
 			sb.WriteByte('\n')
 		}
-		sb.WriteString(formatEntry(e))
+		sb.WriteString(formatEntry(e, planea.NeedsInteractive(e.Profile), time.Now()))
 	}
 	for _, name := range corrupt {
 		if sb.Len() > 0 {
@@ -210,48 +210,57 @@ func AuthRefresh(profile string) (string, error) {
 		}
 	}
 
-	entry, err := keychain.Load(profile)
-	if err != nil {
-		if errors.Is(err, keychain.ErrNotFound) {
-			return "", fmt.Errorf("profile %q not found — run: teamscli auth login --profile %s", profile, profile)
+	var updated keychain.Entry
+	err := keychain.WithLock(profile, func() error {
+		entry, err := keychain.Load(profile)
+		if err != nil {
+			if errors.Is(err, keychain.ErrNotFound) {
+				return fmt.Errorf("profile %q not found — run: teamscli auth login --profile %s", profile, profile)
+			}
+			return err
 		}
-		return "", err
-	}
-
-	updated, err := graph.Refresh(entry)
+		if updated, err = graph.Refresh(entry); err != nil {
+			return err
+		}
+		if err := keychain.Save(updated); err != nil {
+			return fmt.Errorf("token refreshed but could not save: %w", err)
+		}
+		return nil
+	})
 	if err != nil {
-		return "", fmt.Errorf("refresh failed: %w — run: teamscli auth reauth --profile %s", err, profile)
-	}
-
-	// Carry over Plane A refresh token from the original entry (graph.Refresh
-	// only touches Graph fields).
-	updated.PlaneARefreshToken = entry.PlaneARefreshToken
-
-	if err := keychain.Save(updated); err != nil {
-		return "", fmt.Errorf("token refreshed but could not save: %w", err)
+		return "", err
 	}
 
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "refreshed: %s (expires %s)", profile, updated.ExpiresAt.Format("2006-01-02 15:04"))
 
-	// Attempt to refresh all Plane A scopes; non-fatal on failure.
-	if updated.PlaneARefreshToken != "" {
-		tm := planea.NewTokenManager(profile)
-		planeAErrs := refreshPlaneAScopes(tm)
-		if planeAErrs != "" {
-			fmt.Fprintf(&sb, "\nPlane A refresh: %s", planeAErrs)
-		} else {
-			fmt.Fprintf(&sb, "\nPlane A: refreshed")
-		}
+	// Plane A is non-fatal. Renewal runs even for entries without a Plane A
+	// token, which heals profiles whose token was lost.
+	ctx := context.Background()
+	renewed, err := planea.RenewIfAging(ctx, profile, planeARenewAge)
+	switch {
+	case err != nil:
+		fmt.Fprintf(&sb, "\nPlane A renewal: %v", err)
+	case renewed:
+		fmt.Fprintf(&sb, "\nPlane A: session renewed in headless Chrome")
+	}
+	if planeAErrs := refreshPlaneAScopes(ctx, planea.NewTokenManager(profile)); planeAErrs != "" {
+		fmt.Fprintf(&sb, "\nPlane A refresh: %s", planeAErrs)
+	} else {
+		fmt.Fprintf(&sb, "\nPlane A: refreshed")
 	}
 
 	return sb.String(), nil
 }
 
+// planeARenewAge is when the daemon replaces the Plane A refresh token. AAD
+// kills it 24 h after the authorization-code exchange; renewing at 12 h leaves
+// ~15 runs of the 45-minute daemon to retry.
+const planeARenewAge = 12 * time.Hour
+
 // refreshPlaneAScopes attempts to refresh all Plane A scopes and returns a
 // diagnostic string describing any failures (empty string = all ok).
-func refreshPlaneAScopes(tm *planea.TokenManager) string {
-	ctx := context.Background()
+func refreshPlaneAScopes(ctx context.Context, tm *planea.TokenManager) string {
 	var errs []string
 	for _, scope := range planea.AllPlaneAScopes {
 		if _, err := tm.GetToken(ctx, scope); err != nil {
@@ -267,9 +276,8 @@ func refreshPlaneAScopes(tm *planea.TokenManager) string {
 // ---------------------------------------------------------------------------
 
 // formatEntry renders a single keychain.Entry in the canonical status block,
-// including a Plane A section when planea_refresh_token is present.
-func formatEntry(e keychain.Entry) string {
-	now := time.Now()
+// ending with the Plane A session state.
+func formatEntry(e keychain.Entry, needsInteractive bool, now time.Time) string {
 	diff := e.ExpiresAt.Sub(now)
 
 	var expiryHint string
@@ -294,12 +302,24 @@ func formatEntry(e keychain.Entry) string {
 		e.SavedAt.Format("2006-01-02 15:04"),
 	)
 
-	// Plane A block — shown when the second PKCE flow has been completed.
-	if e.PlaneARefreshToken != "" {
-		fmt.Fprintf(&sb, "\nplane-a: acquired")
-	} else {
+	switch {
+	case needsInteractive:
+		fmt.Fprintf(&sb, "\nplane-a: needs interactive login — run: teamscli auth reauth --profile %s", e.Profile)
+	case e.PlaneARefreshToken == "":
 		fmt.Fprintf(&sb, "\nplane-a: not yet acquired (unlocks org chart, title, department) — run: teamscli auth reauth --profile %s", e.Profile)
+	case e.PlaneAAcquiredAt.IsZero():
+		fmt.Fprintf(&sb, "\nplane-a: acquired (age unknown; renews on the next daemon run)")
+	default:
+		fmt.Fprintf(&sb, "\nplane-a: acquired %s ago, renews at %dh", formatAge(now.Sub(e.PlaneAAcquiredAt)), int(planeARenewAge.Hours()))
 	}
 
 	return sb.String()
+}
+
+// formatAge renders d as "45m" below an hour, else whole hours ("6h").
+func formatAge(d time.Duration) string {
+	if d < time.Hour {
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	}
+	return fmt.Sprintf("%dh", int(d.Hours()))
 }

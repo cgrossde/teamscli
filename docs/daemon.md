@@ -2,13 +2,14 @@
 
 Manage a launchd agent that silently refreshes your Microsoft Teams access token
 every 45 minutes. Because access tokens expire after 1 hour, refreshing at 45
-minutes maintains a 15-minute buffer. The refresh token itself (~90-day lifetime)
-is renewed on every successful refresh call.
+minutes maintains a 15-minute buffer. The Graph refresh token itself (~90-day
+lifetime) is renewed on successful refresh calls.
 
 One agent is installed per credential profile. The agent runs
 `teamscli auth refresh --profile <profile>` on a timer and writes output to a
-per-profile log file. No browser is ever opened; the refresh flow is entirely
-silent.
+per-profile log file. Plane A uses a fixed 24-hour SPA refresh token, so the
+daemon also launches headless Chrome when that session is missing or at least
+12 hours old. Normal runs remain silent; renewal prints one progress line.
 
 `teamscli auth login` suggests running `teamscli auth daemon start` after a successful
 first login.
@@ -43,9 +44,10 @@ seconds (45 minutes) via `StartInterval`. Because launchd `StartInterval` is use
 (not `StartCalendarInterval`), the agent **persists across reboots** — launchd
 re-registers it automatically when the user logs in.
 
-The absolute path to the `teamscli` binary is resolved at install time via
-`$PATH` (falling back to the running executable), so the daemon works regardless
-of shell environment.
+The absolute path to the `teamscli` binary is found at install time via `$PATH`
+(falling back to the running executable), but symlinks are deliberately not
+resolved. A stable Homebrew shim such as `/opt/homebrew/bin/teamscli` therefore
+survives cask upgrades.
 
 ### daemon stop
 
@@ -62,8 +64,10 @@ file is preserved.
 teamscli auth daemon status [--profile <profile>]
 ```
 
-Prints profile, state (`loaded` or `running (pid N)`), refresh interval, plist
-path, and log path.
+Prints profile, state, refresh interval, plist path, and log path. State is one
+of `running (pid N)`, `loaded`, `last run failed (exit N)`,
+`not loaded by launchd`, or `broken — binary not found: <path>`. Broken/failed
+states include a stop-and-start recovery command.
 
 ### daemon logs
 
@@ -122,8 +126,20 @@ default environment differs.
 profile:  default
 state:    running (pid 8341)
 interval: every 45 min
-plist:    /Users/jsmith/Library/LaunchAgents/de.chris-labs.teamscli.default.plist
-logs:     /Users/jsmith/Library/Logs/teamscli/default-refresh.log
+plist:    /Users/alice/Library/LaunchAgents/de.chris-labs.teamscli.default.plist
+logs:     /Users/alice/Library/Logs/teamscli/default-refresh.log
+→ teamscli auth daemon logs --profile default
+```
+
+When the recorded binary disappeared:
+
+```
+profile:  default
+state:    broken — binary not found: /opt/homebrew/bin/teamscli
+interval: every 45 min
+plist:    /Users/alice/Library/LaunchAgents/de.chris-labs.teamscli.default.plist
+logs:     /Users/alice/Library/Logs/teamscli/default-refresh.log
+→ teamscli auth daemon stop --profile default && teamscli auth daemon start --profile default
 → teamscli auth daemon logs --profile default
 ```
 
@@ -158,8 +174,8 @@ $ teamscli auth daemon status
 profile:  default
 state:    running (pid 8341)
 interval: every 45 min
-plist:    /Users/jsmith/Library/LaunchAgents/de.chris-labs.teamscli.default.plist
-logs:     /Users/jsmith/Library/Logs/teamscli/default-refresh.log
+plist:    /Users/alice/Library/LaunchAgents/de.chris-labs.teamscli.default.plist
+logs:     /Users/alice/Library/Logs/teamscli/default-refresh.log
 → teamscli auth daemon logs --profile default
 ```
 

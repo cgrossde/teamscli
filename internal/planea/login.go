@@ -39,47 +39,27 @@ const (
 // already open from the Graph login.  It attaches via CDP on port 9223,
 // opens a new tab, and silently captures the auth code from the AAD redirect
 // fragment — no second browser prompt, no second Chrome process.
-func PlaneALogin(ctx context.Context, _ string) (string, error) {
-	refreshToken, err := pkceFlowViaCDP(ctx, ScopeSpaces)
-	if err != nil {
-		return "", err
-	}
-
-	// Verify the refresh token covers all other Plane A scopes.
-	for _, scope := range []string{ScopeIC3, ScopeChatSvcAgg, ScopePresence} {
-		if _, err := postPlaneAToken(ctx, url.Values{
-			"grant_type":    {"refresh_token"},
-			"refresh_token": {refreshToken},
-			"client_id":     {PlaneAClientID},
-			"scope":         {scope},
-			"redirect_uri":  {planeARedirectURI},
-		}); err != nil {
-			return "", fmt.Errorf("Plane A scope verification (%s): %w", scopeShortName(scope), err)
-		}
-	}
-
-	return refreshToken, nil
-}
-
-// pkceFlowViaCDP attaches to the running Chrome instance via CDP, opens a new
-// tab for the AAD PKCE flow, and returns the refresh token.
-func pkceFlowViaCDP(ctx context.Context, scope string) (string, error) {
+// The returned refresh token is verified against every Plane A scope.
+func PlaneALogin(ctx context.Context) (string, error) {
 	verifier, challenge, err := graph.GenerateVerifier()
 	if err != nil {
 		return "", fmt.Errorf("generate Plane A PKCE verifier: %w", err)
 	}
+	fragment, err := cdpCaptureRedirectFragment(ctx, buildPlaneAAuthorizeURL(ScopeSpaces, challenge))
+	if err != nil {
+		return "", err
+	}
+	code, err := parseRedirectFragment(fragment)
+	if err != nil {
+		return "", err
+	}
+	return exchangePlaneACode(ctx, code, verifier, ScopeSpaces)
+}
 
-	q := url.Values{}
-	q.Set("client_id", PlaneAClientID)
-	q.Set("response_type", "code")
-	q.Set("response_mode", "fragment")
-	q.Set("redirect_uri", planeARedirectURI)
-	q.Set("scope", scope)
-	q.Set("code_challenge", challenge)
-	q.Set("code_challenge_method", "S256")
-	q.Set("prompt", "none") // SSO session is live — silent redirect, no user input
-	authURL := "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?" + q.Encode()
-
+// cdpCaptureRedirectFragment attaches to the running Chrome instance via CDP,
+// opens a new tab at authURL, and returns the fragment of the redirect to
+// planeARedirectURI.
+func cdpCaptureRedirectFragment(ctx context.Context, authURL string) (string, error) {
 	// Wait for Chrome's CDP port to be ready.
 	if err := cdpWaitReady(ctx, cdpPort, cdpStartupTimeout); err != nil {
 		return "", fmt.Errorf("Chrome CDP not ready: %w", err)
@@ -100,37 +80,7 @@ func pkceFlowViaCDP(ctx context.Context, scope string) (string, error) {
 	defer cdpCloseTab(cdpPort, tabID) //nolint — best-effort
 
 	// Poll until the tab URL starts with the Plane A redirect URI.
-	fragment, err := cdpWaitForRedirect(ctx, conn, planeARedirectURI, 30*time.Second)
-	if err != nil {
-		return "", err
-	}
-
-	// Parse the fragment: code=…&session_state=…
-	params, err := url.ParseQuery(fragment)
-	if err != nil {
-		return "", fmt.Errorf("parse Plane A redirect fragment: %w", err)
-	}
-	if errCode := params.Get("error"); errCode != "" {
-		return "", fmt.Errorf("Plane A auth error %s: %s", errCode, params.Get("error_description"))
-	}
-	code := params.Get("code")
-	if code == "" {
-		return "", fmt.Errorf("Plane A redirect fragment missing code (got: %s)", fragment)
-	}
-
-	tok, err := postPlaneAToken(ctx, url.Values{
-		"grant_type":    {"authorization_code"},
-		"code":          {code},
-		"redirect_uri":  {planeARedirectURI},
-		"client_id":     {PlaneAClientID},
-		"code_verifier": {verifier},
-		"scope":         {scope},
-	})
-	if err != nil {
-		return "", fmt.Errorf("Plane A token exchange: %w", err)
-	}
-
-	return tok.RefreshToken, nil
+	return cdpWaitForRedirect(ctx, conn, planeARedirectURI, 30*time.Second)
 }
 
 // cdpWaitReady polls GET /json/version until Chrome answers or timeout expires.
@@ -256,6 +206,8 @@ func scopeShortName(scope string) string {
 		return "spaces"
 	case ScopePresence:
 		return "presence"
+	case ScopeSubstrate:
+		return "substrate"
 	default:
 		return scope
 	}

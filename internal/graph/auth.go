@@ -15,29 +15,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/cgrossde/teamscli/internal/chrome"
 	"github.com/cgrossde/teamscli/internal/keychain"
 )
 
 const (
 	clientID     = "14d82eec-204b-4c2f-b7e8-296a70dab67e" // Microsoft Graph PowerShell — PKCE public client
-	tokenURL     = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 	authorizeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 	graphBase    = "https://graph.microsoft.com/v1.0"
 	scopes       = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
 )
 
-// TokenResponse is the JSON payload returned by the Microsoft token endpoint.
-type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresIn    int    `json:"expires_in"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	Error        string `json:"error,omitempty"`
-	ErrorDesc    string `json:"error_description,omitempty"`
-}
+// tokenURL is a var so tests can point it at an httptest server.
+var tokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 
 // Login performs the PKCE authorization-code flow and returns a populated
 // keychain.Entry. The browser is opened via Chrome with corporate SSO certificate
@@ -90,7 +83,7 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 
 	go func() { _ = srv.Serve(ln) }()
 
-	chromeProfileDir := filepath.Join(os.Getenv("HOME"), ".config", "teamscli", "chrome-profile")
+	chromeProfileDir := chrome.ProfileDir()
 	if err := openWithChrome(authURL, chromeProfileDir); err != nil {
 		return keychain.Entry{}, fmt.Errorf("open browser: %w", err), nil
 	}
@@ -112,7 +105,9 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 		callbackErr = whileChromeOpen(ctx)
 	}
 
-	tok, err := postToken(url.Values{
+	tokCtx, cancel := context.WithTimeout(ctx, TokenTimeout)
+	defer cancel()
+	tok, err := postToken(tokCtx, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {redirectURI},
@@ -138,81 +133,101 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 	}, nil, callbackErr
 }
 
-// Refresh exchanges a refresh token for a new access token. On 4xx it returns
-// a corrective error directing the user to re-authenticate.
+// Refresh exchanges e's Graph refresh token for a new access token and returns
+// e with the Graph fields updated; every other field is preserved. A rejected
+// grant yields a corrective error directing the user to log in again.
 func Refresh(e keychain.Entry) (keychain.Entry, error) {
-	tok, err := postToken(url.Values{
+	ctx, cancel := context.WithTimeout(context.Background(), TokenTimeout)
+	defer cancel()
+	tok, err := postToken(ctx, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {e.RefreshToken},
 		"client_id":     {clientID},
 		"scope":         {scopes},
 	})
 	if err != nil {
-		return keychain.Entry{}, fmt.Errorf("refresh token expired — run: teamscli auth login --profile %s", e.Profile)
+		var te *TokenError
+		if errors.As(err, &te) && te.Code == "invalid_grant" {
+			return keychain.Entry{}, fmt.Errorf("Graph refresh token rejected (%w) — run: teamscli auth login --profile %s", err, e.Profile)
+		}
+		return keychain.Entry{}, fmt.Errorf("refresh Graph token: %w", err)
 	}
 
-	return keychain.Entry{
-		Profile:      e.Profile,
-		Account:      e.Account,
-		AccessToken:  tok.AccessToken,
-		RefreshToken: tok.RefreshToken,
-		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second),
-	}, nil
+	e.AccessToken = tok.AccessToken
+	if tok.RefreshToken != "" {
+		e.RefreshToken = tok.RefreshToken
+	}
+	e.ExpiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second)
+	e.SavedAt = time.Time{} // Save stamps it
+	return e, nil
 }
 
 // GetValidToken returns a non-expired access token for profile, refreshing
 // automatically when needed. It saves the updated entry back to the keychain.
 func GetValidToken(profile string) (string, error) {
-	e, err := keychain.Load(profile)
-	if err != nil {
-		if errors.Is(err, keychain.ErrNotFound) {
-			return "", fmt.Errorf("no credentials for profile %q — run: teamscli auth login", profile)
-		}
-		return "", fmt.Errorf("load keychain entry: %w", err)
-	}
-
-	if e.AccessToken != "" && time.Now().Add(5*time.Minute).Before(e.ExpiresAt) {
-		return e.AccessToken, nil
-	}
-
-	refreshed, err := Refresh(e)
+	e, err := loadEntry(profile)
 	if err != nil {
 		return "", err
 	}
-
-	if saveErr := keychain.Save(refreshed); saveErr != nil {
-		// Non-fatal: caller still gets a valid token.
-		_ = saveErr
+	if graphTokenValid(e) {
+		return e.AccessToken, nil
 	}
 
-	return refreshed.AccessToken, nil
+	var token string
+	err = keychain.WithLock(profile, func() error {
+		// Reload: another process may have refreshed while we waited.
+		e, err := loadEntry(profile)
+		if err != nil {
+			return err
+		}
+		if graphTokenValid(e) {
+			token = e.AccessToken
+			return nil
+		}
+		refreshed, err := Refresh(e)
+		if err != nil {
+			return err
+		}
+		// Non-fatal: caller still gets a valid token.
+		_ = keychain.Save(refreshed)
+		token = refreshed.AccessToken
+		return nil
+	})
+	return token, err
 }
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
+func loadEntry(profile string) (keychain.Entry, error) {
+	e, err := keychain.Load(profile)
+	if err != nil {
+		if errors.Is(err, keychain.ErrNotFound) {
+			return keychain.Entry{}, fmt.Errorf("no credentials for profile %q — run: teamscli auth login", profile)
+		}
+		return keychain.Entry{}, fmt.Errorf("load keychain entry: %w", err)
+	}
+	return e, nil
+}
+
+func graphTokenValid(e keychain.Entry) bool {
+	return e.AccessToken != "" && time.Now().Add(5*time.Minute).Before(e.ExpiresAt)
+}
+
 // postToken POSTs form values to tokenURL and decodes the response.
-func postToken(vals url.Values) (TokenResponse, error) {
-	resp, err := http.PostForm(tokenURL, vals)
+func postToken(ctx context.Context, vals url.Values) (TokenResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(vals.Encode()))
+	if err != nil {
+		return TokenResponse{}, fmt.Errorf("build token request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return TokenResponse{}, fmt.Errorf("POST token endpoint: %w", err)
 	}
 	defer resp.Body.Close()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return TokenResponse{}, fmt.Errorf("read token response: %w", err)
-	}
-
-	var tok TokenResponse
-	if err := json.Unmarshal(body, &tok); err != nil {
-		return TokenResponse{}, fmt.Errorf("decode token response: %w", err)
-	}
-	if tok.Error != "" {
-		return TokenResponse{}, fmt.Errorf("%s: %s", tok.Error, tok.ErrorDesc)
-	}
-	return tok, nil
+	return DecodeTokenResponse(resp)
 }
 
 // GenerateVerifier creates a PKCE code_verifier and its SHA-256 code_challenge.
@@ -266,7 +281,7 @@ func fetchMe(accessToken string) (string, error) {
 // foreground window even when Chrome is already running. On other platforms it
 // runs the binary directly.
 func openWithChrome(authURL, profileDir string) error {
-	binary, err := FindChromeBinary()
+	binary, err := chrome.FindBinary()
 	if err != nil {
 		return exec.Command("open", authURL).Start()
 	}
@@ -275,9 +290,6 @@ func openWithChrome(authURL, profileDir string) error {
 
 	chromeArgs := []string{
 		"--no-sandbox",
-		"--no-first-run",
-		"--no-default-browser-check",
-		"--use-mock-keychain=false",
 		"--new-window",
 		// Suppress "Chrome didn't shut down correctly" / "Restore pages?" dialog.
 		"--no-restore-last-session",
@@ -285,12 +297,12 @@ func openWithChrome(authURL, profileDir string) error {
 		// Expose a CDP endpoint so the Plane A login can attach to this running
 		// instance and navigate a tab without spawning a second Chrome process.
 		"--remote-debugging-port=9223",
-		`--auto-select-certificate-for-urls={"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`,
-		`--auto-select-certificate-for-urls={"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`,
-		`--auto-select-certificate-for-urls={"pattern":"https://certauth.login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`,
 		"--user-data-dir=" + profileDir,
-		authURL,
 	}
+	for _, s := range chrome.Switches() {
+		chromeArgs = append(chromeArgs, s.Arg())
+	}
+	chromeArgs = append(chromeArgs, authURL)
 
 	// On macOS: derive the .app bundle path from the binary path and use
 	// `open -n -a <App> --args <flags>` — -n forces a new Chrome instance even
@@ -340,35 +352,3 @@ func closeChromeWindow(profileDir string) {
 	// SIGKILL any remaining processes (renderer helpers, GPU process, etc.).
 	_ = exec.Command("pkill", "-KILL", "-f", "--", "--user-data-dir="+profileDir).Run()
 }
-
-// FindChromeBinary returns the path to the first Chrome/Chromium/Brave binary
-// found on macOS, or an error if none are present.
-// CHROME_APP env var (path to the .app bundle or binary) overrides the search.
-func FindChromeBinary() (string, error) {
-	if p := os.Getenv("CHROME_APP"); p != "" {
-		if _, err := os.Stat(p); err == nil {
-			return p, nil
-		}
-	}
-	candidates := []string{
-		"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-		"/Applications/Chromium.app/Contents/MacOS/Chromium",
-		"/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-		"/usr/bin/google-chrome",
-		"/usr/bin/google-chrome-stable",
-		"/usr/bin/chromium-browser",
-		"/usr/bin/chromium",
-	}
-	for _, c := range candidates {
-		if _, err := os.Stat(c); err == nil {
-			return c, nil
-		}
-	}
-	for _, name := range []string{"google-chrome", "google-chrome-stable", "chromium-browser", "chromium"} {
-		if p, err := exec.LookPath(name); err == nil {
-			return p, nil
-		}
-	}
-	return "", fmt.Errorf("no Chrome, Chromium, or Brave browser found; install Google Chrome or set CHROME_APP")
-}
-

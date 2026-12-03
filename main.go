@@ -14,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/cgrossde/teamscli/cmd"
+	"github.com/cgrossde/teamscli/internal/chrome"
 	"github.com/cgrossde/teamscli/internal/daemon"
 	"github.com/cgrossde/teamscli/internal/graph"
 	"github.com/cgrossde/teamscli/internal/keychain"
@@ -47,6 +48,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	slog.SetDefault(slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{
 		Level: slog.LevelInfo,
 	})))
+	planea.Progress = stderr
 
 	root := buildRoot(stdout, stderr)
 	root.SetArgs(args)
@@ -323,8 +325,23 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 			}
 		}
 
+		// Login kills every Chrome process on the teamscli profile when it
+		// finishes, which would abort a headless renewal mid-flight.
+		unlockChrome, err := chrome.Lock(c.Context(), func() {
+			fmt.Fprintln(stderr, "waiting for background token renewal…")
+		})
+		if err != nil {
+			output.Print(c.OutOrStdout(), c.ErrOrStderr(), output.Result{
+				Stderr:   fmt.Sprintf("login for profile %q: %v — retry: teamscli auth login --profile %s", profile, err, profile),
+				ExitCode: 1,
+			})
+			return errAlreadyPresented
+		}
+		defer unlockChrome()
+
 		if isReauth {
-			if derr := keychain.Delete(profile); derr != nil && !errors.Is(derr, keychain.ErrNotFound) {
+			derr := keychain.WithLock(profile, func() error { return keychain.Delete(profile) })
+			if derr != nil && !errors.Is(derr, keychain.ErrNotFound) {
 				output.Print(c.OutOrStdout(), c.ErrOrStderr(), output.Result{
 					Stderr:   fmt.Sprintf("delete existing credentials: %v — you may need to remove the entry manually", derr),
 					ExitCode: 1,
@@ -339,7 +356,7 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 		var planeART string
 		whileChromeOpen := func(ctx context.Context) error {
 			fmt.Fprintf(stdout, "Acquiring Plane A token (Teams internal API)...\n")
-			rt, err := planea.PlaneALogin(ctx, "" /* unused */)
+			rt, err := planea.PlaneALogin(ctx)
 			if err != nil {
 				return err
 			}
@@ -364,9 +381,11 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 			fmt.Fprintf(stderr, "Run `teamscli auth reauth --profile %s` to retry.\n", profile)
 		} else {
 			entry.PlaneARefreshToken = planeART
+			entry.PlaneAAcquiredAt = time.Now().UTC()
 		}
 
-		if serr := keychain.Save(entry); serr != nil {
+		serr := keychain.WithLock(profile, func() error { return keychain.Save(entry) })
+		if serr != nil {
 			output.Print(c.OutOrStdout(), c.ErrOrStderr(), output.Result{
 				Stderr:   fmt.Sprintf("save credentials for profile %q: %v — run: teamscli auth login --profile %s", profile, serr, profile),
 				ExitCode: 1,
@@ -374,6 +393,12 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 			})
 			return errAlreadyPresented
 		}
+		if planeAErr == nil {
+			if ferr := planea.ClearNeedsInteractive(profile); ferr != nil {
+				fmt.Fprintf(stderr, "warning: %v\n", ferr)
+			}
+		}
+		unlockChrome() // Chrome is closed; don't hold the lock across the daemon prompt
 
 		var planeANote string
 		if planeAErr != nil {

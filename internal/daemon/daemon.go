@@ -12,9 +12,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/template"
-	"time"
 )
 
 const (
@@ -85,6 +85,8 @@ func LogPath(profile string) string {
 // Install writes the launchd plist and loads it with launchctl.
 // If a plist already exists for this profile it is replaced and reloaded.
 func Install(profile string) error {
+	// The $PATH result is kept unresolved: for Homebrew it is the stable shim
+	// (/opt/homebrew/bin/teamscli), whose versioned target changes on upgrade.
 	binary, err := exec.LookPath("teamscli")
 	if err != nil {
 		// Fallback: use the running binary.
@@ -93,9 +95,10 @@ func Install(profile string) error {
 			return fmt.Errorf("locate teamscli binary: %w", err)
 		}
 	}
-	binary, err = filepath.EvalSymlinks(binary)
-	if err != nil {
-		return fmt.Errorf("resolve teamscli binary path: %w", err)
+	if !filepath.IsAbs(binary) {
+		if binary, err = filepath.Abs(binary); err != nil {
+			return fmt.Errorf("resolve teamscli binary path: %w", err)
+		}
 	}
 
 	logFile := LogPath(profile)
@@ -156,11 +159,16 @@ func Remove(profile string) error {
 type Status struct {
 	Profile   string
 	Installed bool
+	Loaded    bool // launchctl knows the label
 	Running   bool
 	PID       int
-	PlistPath string
-	LogPath   string
-	NextRun   time.Time
+	LastExit  int // exit code of the last run; negative = killed by that signal
+	// Binary is the program recorded in the plist; BinaryMissing is set when
+	// it no longer exists (go clean, moved checkout, uninstalled cask).
+	Binary        string
+	BinaryMissing bool
+	PlistPath     string
+	LogPath       string
 }
 
 // GetStatus returns the current daemon status for a given profile.
@@ -177,25 +185,51 @@ func GetStatus(profile string) Status {
 	}
 	s.Installed = true
 
-	// Ask launchctl for the PID.
-	out, err := exec.Command("launchctl", "list", Label(profile)).Output()
-	if err != nil {
-		return s
+	if out, err := exec.Command("plutil", "-extract", "ProgramArguments.0", "raw", "-o", "-", plistPath).Output(); err == nil {
+		s.Binary = strings.TrimSpace(string(out))
+		if _, err := os.Stat(s.Binary); err != nil {
+			s.BinaryMissing = true
+		}
 	}
 
-	// Output format: "PID\tLastExit\tLabel\n"
-	// PID is "-" when not running.
-	line := strings.TrimSpace(string(out))
-	fields := strings.Fields(line)
-	if len(fields) >= 1 && fields[0] != "-" {
-		var pid int
-		if _, err := fmt.Sscanf(fields[0], "%d", &pid); err == nil {
-			s.PID = pid
-			s.Running = pid > 0
+	// With a label argument launchctl prints a plist dictionary instead of the
+	// table, so list everything and pick the matching row.
+	if out, err := exec.Command("launchctl", "list").Output(); err == nil {
+		if row, ok := findLaunchctlRow(string(out), Label(profile)); ok {
+			s.Loaded = true
+			s.PID = row.pid
+			s.Running = row.pid > 0
+			s.LastExit = row.lastExit
 		}
 	}
 
 	return s
+}
+
+type launchctlRow struct {
+	pid      int // 0 when not running
+	lastExit int
+}
+
+// findLaunchctlRow parses `launchctl list` output ("PID\tStatus\tLabel" rows)
+// and returns the row for label. PID is "-" when the job is not running;
+// Status is the decoded exit code, negative when killed by a signal.
+func findLaunchctlRow(out, label string) (launchctlRow, bool) {
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Split(strings.TrimSpace(line), "\t")
+		if len(fields) != 3 || fields[2] != label {
+			continue
+		}
+		var row launchctlRow
+		if fields[0] != "-" {
+			row.pid, _ = strconv.Atoi(fields[0])
+		}
+		if fields[1] != "-" {
+			row.lastExit, _ = strconv.Atoi(fields[1])
+		}
+		return row, true
+	}
+	return launchctlRow{}, false
 }
 
 // FormatStatus renders a Status as human-readable text.
@@ -203,12 +237,31 @@ func FormatStatus(s Status) string {
 	if !s.Installed {
 		return fmt.Sprintf("daemon not installed for profile %q\n→ teamscli auth daemon start --profile %s", s.Profile, s.Profile)
 	}
-	state := "loaded"
-	if s.Running {
+
+	reinstall := fmt.Sprintf("→ teamscli auth daemon stop --profile %s && teamscli auth daemon start --profile %s", s.Profile, s.Profile)
+	var state, hint string
+	switch {
+	case s.BinaryMissing:
+		state = "broken — binary not found: " + s.Binary
+		hint = reinstall
+	case s.Running:
 		state = fmt.Sprintf("running (pid %d)", s.PID)
+	case !s.Loaded:
+		state = "not loaded by launchd"
+		hint = reinstall
+	case s.LastExit != 0:
+		state = fmt.Sprintf("last run failed (exit %d)", s.LastExit)
+		hint = reinstall
+	default:
+		state = "loaded"
 	}
-	return fmt.Sprintf(
-		"profile:  %s\nstate:    %s\ninterval: every %d min\nplist:    %s\nlogs:     %s\n→ teamscli auth daemon logs --profile %s",
-		s.Profile, state, intervalSeconds/60, s.PlistPath, s.LogPath, s.Profile,
-	)
+
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "profile:  %s\nstate:    %s\ninterval: every %d min\nplist:    %s\nlogs:     %s",
+		s.Profile, state, intervalSeconds/60, s.PlistPath, s.LogPath)
+	if hint != "" {
+		fmt.Fprintf(&sb, "\n%s", hint)
+	}
+	fmt.Fprintf(&sb, "\n→ teamscli auth daemon logs --profile %s", s.Profile)
+	return sb.String()
 }
