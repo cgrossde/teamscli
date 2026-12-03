@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/cgrossde/teamscli/internal/graph"
 	"github.com/cgrossde/teamscli/internal/idcache"
@@ -313,6 +314,12 @@ func acquireOneTranscript(
 		cleanedName = base + ".txt"
 		text := graph.ParseVTTToText(vtt)
 		if err := writeAcquireFile(filepath.Join(flags.Out, cleanedName), []byte(text+"\n"), flags.Force); err != nil {
+			// Do not leave an unmanifested .vtt behind: the next run would
+			// refuse to overwrite it. With --force the file may have replaced
+			// an older valid one, so leave it alone.
+			if rawName != "" && !flags.Force {
+				_ = os.Remove(filepath.Join(flags.Out, rawName))
+			}
 			return err
 		}
 		sum, err := sha256File(filepath.Join(flags.Out, cleanedName))
@@ -357,7 +364,7 @@ func transcriptSlug(subject string) string {
 	lastDash := false
 	for _, r := range strings.ToLower(subject) {
 		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			b.WriteRune(r)
 			lastDash = false
 		default:

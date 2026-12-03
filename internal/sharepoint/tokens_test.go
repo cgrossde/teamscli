@@ -42,7 +42,7 @@ func TestPostSharePointToken_InvalidGrant(t *testing.T) {
 	spTokenURL = ts.URL
 	t.Cleanup(func() { spTokenURL = orig })
 
-	_, err := postSharePointToken(context.Background(), "work", url.Values{})
+	_, err := postSharePointToken(context.Background(), "work", spTokenURL, url.Values{})
 	if !errors.Is(err, ErrInvalidGrant) {
 		t.Fatalf("got %v, want ErrInvalidGrant", err)
 	}

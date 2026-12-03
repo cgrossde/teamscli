@@ -14,7 +14,6 @@ import (
 
 	"github.com/cgrossde/teamscli/internal/browser"
 	"github.com/cgrossde/teamscli/internal/graph"
-	"github.com/cgrossde/teamscli/internal/idcache"
 	"github.com/cgrossde/teamscli/internal/keychain"
 	"github.com/spf13/cobra"
 )
@@ -76,6 +75,10 @@ type transcriptResult struct {
 	CreatedDateTime string
 	Plain           string
 	VTT             string
+	// Note explains a source fallback. It is rendered with the result (last
+	// line of plain output, "note" field in JSON) instead of being written to
+	// stderr, which the presenter buffers together with stdout.
+	Note string
 }
 
 func classifyTranscriptRef(r graph.Ref) transcriptRefKind {
@@ -87,13 +90,17 @@ func classifyTranscriptRef(r graph.Ref) transcriptRefKind {
 	case graph.RefEvent:
 		return transcriptRefEvent
 	case graph.RefMeeting:
+		// A short ID resolves through the cache to a calendar event ID. Event
+		// IDs start with AAMk or AQMk depending on the tenant; only Graph
+		// online meeting IDs are reliably identifiable: they are base64 of
+		// "1*<organizer>*…", which always starts with "MSo".
 		switch {
 		case strings.HasPrefix(r.MeetingID, "http://"), strings.HasPrefix(r.MeetingID, "https://"):
 			return transcriptRefJoinURL
-		case strings.HasPrefix(r.MeetingID, "AAMk"):
-			return transcriptRefEvent
-		default:
+		case strings.HasPrefix(r.MeetingID, "MSo"):
 			return transcriptRefOnlineMeetingID
+		default:
+			return transcriptRefEvent
 		}
 	default:
 		return transcriptRefUnsupported
@@ -270,25 +277,27 @@ func parseTranscriptTime(value string) (time.Time, error) {
 	return time.Parse(time.RFC3339, value)
 }
 
-func fetchTranscript(ctx context.Context, profile string, r graph.Ref, flags transcriptFetchFlags, stderr io.Writer) (transcriptResult, error) {
+func fetchTranscript(ctx context.Context, profile string, r graph.Ref, flags transcriptFetchFlags) (transcriptResult, error) {
 	client, err := graph.NewClient(profile)
 	if err != nil {
 		return transcriptResult{}, fmt.Errorf("auth: %w; run: teamscli auth login", err)
 	}
-	return fetchTranscriptWithClient(ctx, client, r, flags, stderr)
+	return fetchTranscriptWithClient(ctx, client, r, flags)
 }
 
-func fetchTranscriptWithClient(ctx context.Context, client *graph.Client, r graph.Ref, flags transcriptFetchFlags, stderr io.Writer) (transcriptResult, error) {
+func fetchTranscriptWithClient(ctx context.Context, client *graph.Client, r graph.Ref, flags transcriptFetchFlags) (transcriptResult, error) {
 	source, reason, err := chooseTranscriptSource(client, r, flags.Source)
 	if err != nil {
 		return transcriptResult{}, err
 	}
-	if reason != "" {
-		fmt.Fprintf(stderr, "note: %s\n", reason)
-	}
 
 	if source == transcriptSourceBrowser {
-		return fetchBrowserTranscript(ctx, client, r, flags)
+		result, err := fetchBrowserTranscript(ctx, client, r, flags)
+		if err != nil {
+			return transcriptResult{}, withNote(reason, err)
+		}
+		result.Note = reason
+		return result, nil
 	}
 
 	result, err := fetchGraphTranscript(ctx, client, r, flags)
@@ -296,15 +305,29 @@ func fetchTranscriptWithClient(ctx context.Context, client *graph.Client, r grap
 		return result, nil
 	}
 
-	// Auto mode falls back only on permission/consent failures. Auth, absence,
-	// throttling, and server errors are real failures and must surface.
+	// Auto mode falls back only on permission, consent, and not-found
+	// failures. Auth, throttling, and server errors must surface.
 	if flags.Source == "" || strings.EqualFold(flags.Source, string(transcriptSourceAuto)) {
 		if graphFallbackEligible(err) && transcriptBrowserSupported(classifyTranscriptRef(r)) {
-			fmt.Fprintln(stderr, "note: Graph transcript access failed; using browser source")
-			return fetchBrowserTranscript(ctx, client, r, flags)
+			const note = "Graph transcript access failed; using browser source"
+			fb, fbErr := fetchBrowserTranscript(ctx, client, r, flags)
+			if fbErr != nil {
+				return transcriptResult{}, withNote(note, fbErr)
+			}
+			fb.Note = note
+			return fb, nil
 		}
 	}
 	return transcriptResult{}, wrapTranscriptGraphError(err)
+}
+
+// withNote prefixes a fallback explanation to a failure so the user sees why
+// the browser source was tried before the underlying error.
+func withNote(note string, err error) error {
+	if note == "" {
+		return err
+	}
+	return fmt.Errorf("%s: %w", note, err)
 }
 
 // wrapTranscriptGraphError turns Graph failures into corrective guidance.
@@ -344,9 +367,9 @@ func wrapTranscriptGraphError(err error) error {
 func graphFallbackEligible(err error) bool {
 	var httpErr *graph.HTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode == 403
+		return httpErr.StatusCode == 403 || httpErr.StatusCode == 404
 	}
-	return false
+	return errors.Is(err, graph.ErrOnlineMeetingNotFound)
 }
 
 func fetchGraphTranscript(ctx context.Context, client *graph.Client, r graph.Ref, flags transcriptFetchFlags) (transcriptResult, error) {
@@ -484,6 +507,9 @@ func runTranscriptRecordingURL(c *cobra.Command, recordingURL string, flags tran
 	if strings.EqualFold(flags.Source, string(transcriptSourceGraph)) {
 		return fmt.Errorf("--recording-url uses the browser source; omit --source graph")
 	}
+	if err := validateTranscriptOutPath(flags.Out); err != nil {
+		return err
+	}
 
 	timeout := flags.Timeout
 	if timeout <= 0 {
@@ -527,8 +553,14 @@ func runTranscriptFetch(c *cobra.Command, args []string, flags transcriptFetchFl
 		return err
 	}
 
+	// Validate --out before fetching, so a bad path fails immediately instead
+	// of after the browser scrape.
+	if err := validateTranscriptOutPath(flags.Out); err != nil {
+		return err
+	}
+
 	ctx := context.Background()
-	result, err := fetchTranscript(ctx, profile, r, flags, c.ErrOrStderr())
+	result, err := fetchTranscript(ctx, profile, r, flags)
 	if err != nil {
 		return err
 	}
@@ -542,7 +574,7 @@ func renderTranscript(w io.Writer, result transcriptResult, flags transcriptFetc
 	}
 
 	if flags.Out != "" {
-		path, err := writeTranscriptFile(flags.Out, payload, flags.VTT, result.TranscriptID)
+		path, err := writeTranscriptFile(flags.Out, payload, flags.VTT, transcriptFileBase(result))
 		if err != nil {
 			return err
 		}
@@ -552,6 +584,9 @@ func renderTranscript(w io.Writer, result transcriptResult, flags transcriptFetc
 			return json.NewEncoder(w).Encode(obj)
 		}
 		fmt.Fprintf(w, "wrote: %s\n", path)
+		if result.Note != "" {
+			fmt.Fprintf(w, "note: %s\n", result.Note)
+		}
 		return nil
 	}
 
@@ -571,6 +606,9 @@ func renderTranscript(w io.Writer, result transcriptResult, flags transcriptFetc
 		fmt.Fprintf(w, "Meeting ended: %s\n\n", result.MeetingEnd.Local().Format("2006-01-02 15:04"))
 	}
 	fmt.Fprintln(w, result.Plain)
+	if result.Note != "" {
+		fmt.Fprintf(w, "\nnote: %s\n", result.Note)
+	}
 	return nil
 }
 
@@ -593,20 +631,66 @@ func transcriptJSON(result transcriptResult, flags transcriptFetchFlags) map[str
 	} else {
 		obj["transcript"] = result.Plain
 	}
+	if result.Note != "" {
+		obj["note"] = result.Note
+	}
 	return obj
 }
 
-// writeTranscriptFile writes payload with 0600 permissions and refuses to
-// overwrite. If out names an existing directory, a filename is derived from
-// the transcript ID.
-func writeTranscriptFile(out, payload string, vtt bool, transcriptID string) (string, error) {
-	dest := out
-	if fi, err := os.Stat(out); err == nil && fi.IsDir() {
-		ext := ".txt"
-		if vtt {
-			ext = ".vtt"
+// transcriptFileBase names a file the same way acquire-transcripts does. The
+// browser path has no transcript ID, so the recording URL identifies it.
+func transcriptFileBase(result transcriptResult) string {
+	id := result.TranscriptID
+	if id == "" {
+		id = result.RecordingURL
+	}
+	return transcriptArtifactBase(result.Topic, result.CreatedDateTime, id)
+}
+
+// outIsDir reports whether out names a directory: an existing one, or a path
+// with a trailing separator.
+func outIsDir(out string) bool {
+	if strings.HasSuffix(out, "/") || strings.HasSuffix(out, string(os.PathSeparator)) {
+		return true
+	}
+	fi, err := os.Stat(out)
+	return err == nil && fi.IsDir()
+}
+
+// validateTranscriptOutPath fails before any network or browser work when the
+// --out path cannot be used.
+func validateTranscriptOutPath(out string) error {
+	if out == "" {
+		return nil
+	}
+	if outIsDir(out) {
+		if err := os.MkdirAll(out, 0o700); err != nil {
+			return fmt.Errorf("create output directory %s: %w", out, err)
 		}
-		dest = filepath.Join(out, "transcript-"+idcache.ShortID(transcriptID)+ext)
+		return nil
+	}
+	if dir := filepath.Dir(out); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create output directory %s: %w", dir, err)
+		}
+	}
+	if _, err := os.Stat(out); err == nil {
+		return fmt.Errorf("refusing to overwrite existing file %s; choose another --out path", out)
+	}
+	return nil
+}
+
+// writeTranscriptFile writes payload with 0600 permissions and refuses to
+// overwrite. If out names a directory (existing or trailing slash), the file
+// is base+ext inside it.
+func writeTranscriptFile(out, payload string, vtt bool, base string) (string, error) {
+	ext := ".txt"
+	if vtt {
+		ext = ".vtt"
+	}
+	dest := out
+	if outIsDir(out) {
+		dest = filepath.Join(out, base+ext)
 	}
 
 	if dir := filepath.Dir(dest); dir != "" && dir != "." {
@@ -634,14 +718,17 @@ func writeTranscriptFile(out, payload string, vtt bool, transcriptID string) (st
 }
 
 // readTranscriptRef implements `teamscli read transcript:<mid>:<tid>`.
-func readTranscriptRef(ctx context.Context, c *graph.Client, w io.Writer, r graph.Ref, asJSON bool, outPath, profile string, stderr io.Writer) error {
+func readTranscriptRef(ctx context.Context, c *graph.Client, w io.Writer, r graph.Ref, asJSON bool, outPath, profile string) error {
 	flags := transcriptFetchFlags{
 		Profile: profile,
 		Source:  string(transcriptSourceAuto),
 		JSON:    asJSON,
 		Out:     outPath,
 	}
-	result, err := fetchTranscriptWithClient(ctx, c, r, flags, stderr)
+	if err := validateTranscriptOutPath(outPath); err != nil {
+		return err
+	}
+	result, err := fetchTranscriptWithClient(ctx, c, r, flags)
 	if err != nil {
 		return err
 	}

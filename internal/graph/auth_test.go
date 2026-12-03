@@ -24,19 +24,12 @@ func TestOAuthConfigFromEnv(t *testing.T) {
 }
 
 func TestOAuthConfigFromEntry(t *testing.T) {
-	t.Run("stored config wins over environment", func(t *testing.T) {
-		t.Setenv("TEAMSCLI_CLIENT_ID", "env-client")
-		t.Setenv("TEAMSCLI_TENANT_ID", "env-tenant")
-		t.Setenv("TEAMSCLI_SCOPES", "Env.Scope")
-
-		cfg, ok := OAuthConfigFromEntry(keychain.Entry{
+	t.Run("stored config is used", func(t *testing.T) {
+		cfg := OAuthConfigFromEntry(keychain.Entry{
 			ClientID: "stored-client",
 			TenantID: "stored-tenant",
 			Scopes:   "Stored.Scope",
 		})
-		if !ok {
-			t.Fatal("expected stored config to be detected")
-		}
 		if cfg.ClientID != "stored-client" || cfg.TenantID != "stored-tenant" || cfg.Scopes != "Stored.Scope" {
 			t.Fatalf("unexpected config: %+v", cfg)
 		}
@@ -45,17 +38,19 @@ func TestOAuthConfigFromEntry(t *testing.T) {
 		}
 	})
 
-	t.Run("upstream entry has no stored config", func(t *testing.T) {
-		if _, ok := OAuthConfigFromEntry(keychain.Entry{}); ok {
-			t.Fatal("expected no stored config")
+	t.Run("empty entry gives defaults even with environment set", func(t *testing.T) {
+		t.Setenv("TEAMSCLI_CLIENT_ID", "env-client")
+		t.Setenv("TEAMSCLI_TENANT_ID", "env-tenant")
+		t.Setenv("TEAMSCLI_SCOPES", "Env.Scope")
+
+		cfg := OAuthConfigFromEntry(keychain.Entry{})
+		if cfg.ClientID != defaultClientID || cfg.TenantID != defaultTenantID || cfg.Scopes != defaultScopes {
+			t.Fatalf("environment leaked into profile config: %+v", cfg)
 		}
 	})
 
 	t.Run("partial config fills defaults", func(t *testing.T) {
-		cfg, ok := OAuthConfigFromEntry(keychain.Entry{ClientID: "stored-client"})
-		if !ok {
-			t.Fatal("expected stored config to be detected")
-		}
+		cfg := OAuthConfigFromEntry(keychain.Entry{ClientID: "stored-client"})
 		if cfg.ClientID != "stored-client" {
 			t.Fatalf("unexpected client ID %q", cfg.ClientID)
 		}

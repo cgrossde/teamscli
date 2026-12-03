@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -496,14 +497,15 @@ func WrapWithPresenter(c *cobra.Command, finalOut, finalErr io.Writer) {
 		var stderrStr string
 		if runErr != nil {
 			exitCode = 1
-			// Prefer the error message as stderr if the buffer is empty,
-			// otherwise the buffer already contains it.
-			if captured == "" {
+			// The buffer may hold partial output (notes, progress lines). Keep
+			// it and append the error unless the command already printed it.
+			stderrStr = captured
+			if stderrStr == "" {
 				stderrStr = runErr.Error()
-			} else {
-				stderrStr = captured
-				captured = ""
+			} else if !strings.Contains(stderrStr, runErr.Error()) {
+				stderrStr = strings.TrimRight(stderrStr, "\n") + "\n" + runErr.Error()
 			}
+			captured = ""
 		}
 
 		output.Print(finalOut, finalErr, output.Result{

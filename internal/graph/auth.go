@@ -74,13 +74,10 @@ func newOAuthConfig(clientID, tenantID, scopes string) OAuthConfig {
 }
 
 // OAuthConfigFromEntry returns the OAuth configuration stored with a profile.
-// The bool is false for upstream-era entries that predate config persistence;
-// callers should then fall back to OAuthConfigFromEnv.
-func OAuthConfigFromEntry(e keychain.Entry) (OAuthConfig, bool) {
-	if e.ClientID == "" && e.TenantID == "" && e.Scopes == "" {
-		return OAuthConfig{}, false
-	}
-
+// Empty fields fall back to the compiled-in defaults, so an entry written by
+// upstream teamscli (no stored config) refreshes with the defaults, and a
+// future change to the default scopes reaches those profiles automatically.
+func OAuthConfigFromEntry(e keychain.Entry) OAuthConfig {
 	clientID := e.ClientID
 	if clientID == "" {
 		clientID = defaultClientID
@@ -93,7 +90,7 @@ func OAuthConfigFromEntry(e keychain.Entry) (OAuthConfig, bool) {
 	if scopes == "" {
 		scopes = defaultScopes
 	}
-	return newOAuthConfig(clientID, tenantID, scopes), true
+	return newOAuthConfig(clientID, tenantID, scopes)
 }
 
 // Login performs the PKCE authorization-code flow and returns a populated
@@ -187,16 +184,26 @@ func Login(ctx context.Context, cfg OAuthConfig, profile string, whileChromeOpen
 		return keychain.Entry{}, fmt.Errorf("fetch user principal name: %w", err), callbackErr
 	}
 
-	return keychain.Entry{
+	// Persist only values that differ from the compiled-in defaults. Default
+	// profiles stay empty, so a later release can change defaultScopes and
+	// every default profile picks it up without a new login.
+	entry = keychain.Entry{
 		Profile:      profile,
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second),
 		Account:      upn,
-		ClientID:     cfg.ClientID,
-		TenantID:     cfg.TenantID,
-		Scopes:       cfg.Scopes,
-	}, nil, callbackErr
+	}
+	if cfg.ClientID != defaultClientID {
+		entry.ClientID = cfg.ClientID
+	}
+	if cfg.TenantID != defaultTenantID {
+		entry.TenantID = cfg.TenantID
+	}
+	if cfg.Scopes != defaultScopes {
+		entry.Scopes = cfg.Scopes
+	}
+	return entry, nil, callbackErr
 }
 
 // Refresh exchanges e's Graph refresh token for a new access token and returns
@@ -230,18 +237,15 @@ func Refresh(cfg OAuthConfig, e keychain.Entry) (keychain.Entry, error) {
 
 // GetValidToken returns a non-expired access token for profile, refreshing
 // automatically when needed. It saves the updated entry back to the keychain.
-func GetValidToken(cfg OAuthConfig, profile string) (string, error) {
+// The profile's stored OAuth configuration decides everything; environment
+// variables only affect Login.
+func GetValidToken(profile string) (string, error) {
 	e, err := loadEntry(profile)
 	if err != nil {
 		return "", err
 	}
 
-	// Profiles created by the configurable-OAuth flow carry their client,
-	// tenant, and scopes. Prefer them so refresh works without the environment
-	// that performed login (notably the launchd daemon, which only sets PATH).
-	if stored, ok := OAuthConfigFromEntry(e); ok {
-		cfg = stored
-	}
+	cfg := OAuthConfigFromEntry(e)
 
 	if graphTokenValid(e) {
 		return e.AccessToken, nil

@@ -219,14 +219,9 @@ func AuthRefresh(profile string) (string, error) {
 			}
 			return err
 		}
-		// Profiles created by the configurable-OAuth flow carry their client,
-		// tenant, and scopes; prefer them so refresh works without the
-		// environment that performed login.
-		cfg := graph.OAuthConfigFromEnv()
-		if stored, ok := graph.OAuthConfigFromEntry(entry); ok {
-			cfg = stored
-		}
-		if updated, err = graph.Refresh(cfg, entry); err != nil {
+		// Refresh uses the profile's stored configuration; environment
+		// variables only affect login.
+		if updated, err = graph.Refresh(graph.OAuthConfigFromEntry(entry), entry); err != nil {
 			return err
 		}
 		if err := keychain.Save(updated); err != nil {

@@ -141,6 +141,11 @@ Fetches a speaker-attributed Teams meeting transcript. The ref determines which 
 | `event:<eventId>` | Graph if both scopes are present, otherwise browser | Load event → join URL → resolve → list → date-filter → download | Load event → join URL → chat ID → scrape the recording |
 | `meeting:<join-url>` | Graph if both scopes are present, otherwise browser | Resolve → list → select → download | Derive chat ID → scrape the recording |
 | `meeting:<onlineMeetingId>` | Graph if the transcript scope is present, otherwise an error | List → select → download | Not available |
+| `meeting:<eventId>` (short ID resolved from the cache) | Same as `event:` | Load event → join URL → … | Load event → join URL → chat ID → scrape |
+
+Graph online meeting IDs start with `MSo` (base64 of `1*<organizer>*…`). A
+`meeting:` value that does not start with `MSo` is treated as a calendar event
+ID, which covers both `AAMk…` and `AQMk…` tenants.
 | `chat:<chatId>` | Browser | Not supported (a chat has no join URL) | Existing recording scrape |
 
 ### Source selection
@@ -152,14 +157,18 @@ path automatically.
 
 - `--source auto` (default): decode the access token's granted scopes. Use
   Graph when the scopes required by the ref are present; otherwise use the
-  browser path when one exists. A fallback prints a note to stderr — stdout
-  stays clean, including in `--json` mode.
+  browser path when one exists. A fallback adds a `note:` line as the last
+  line of plain output, or a `note` field in `--json` mode. If the browser
+  path then fails, the note is prefixed to the error.
 - `--source graph`: force Graph. If the scopes are missing or Graph denies
   access, return a corrective error instead of launching Chrome.
 - `--source browser`: force the headless-Chrome/SharePoint path.
 
-Fallback is only attempted for permission/consent failures (HTTP 403). It is
-not attempted for 401, 404, 429, or 5xx responses.
+Fallback is attempted for permission/consent failures (HTTP 403) and for a
+meeting that Graph cannot find (HTTP 404 or `ErrOnlineMeetingNotFound`). It is
+not attempted for 401, 429, or 5xx responses. No-transcript results are not
+retried on the browser path: if Graph reports no transcripts, SharePoint has
+none either.
 
 ### Graph path
 
@@ -205,9 +214,9 @@ Requirements:
 | `--id <transcriptId>` | string | Select a specific transcript when a meeting has several |
 | `--date YYYY-MM-DD` | string | Select the transcript created on this UTC date; defaults to the event's start date (UTC) for `event:` refs |
 | `--recording-url <url>` | string | Transcribe this exact HTTPS SharePoint recording instead of discovering the latest recording from a chat ref (browser source) |
-| `--vtt` | bool | Output raw VTT (Graph path only; the browser path has no VTT payload) |
+| `--vtt` | bool | Output raw VTT (Graph path only; the browser path errors instead of silently returning plain text) |
 | `--json` | bool | Emit one JSON object (schema below) |
-| `--out <path>` | string | Write the payload to a file with `0600` permissions instead of stdout; refuses to overwrite |
+| `--out <path>` | string | Write the payload to `path`, or into it when it is a directory (existing, or ending in `/`) using `<date>-<subject>-<id>.txt|.vtt`; `0600`, refuses to overwrite. The path is validated before any network or browser work |
 | `--timeout N` | int | Browser timeout in seconds (default: 90) |
 | `--chrome-profile <dir>` | string | Override the Chrome user-data-dir (browser source; default: `~/.config/teamscli/chrome-profile`) |
 | `--no-headless` | bool | Open a visible Chrome window (browser source; for SSO debugging) |
@@ -240,7 +249,8 @@ Without `--vtt`:
   "meetingId":       "string — online meeting ID (Graph path only)",
   "transcriptId":    "string — transcript ID (Graph path only)",
   "createdDateTime": "string — RFC 3339 timestamp (Graph path only)",
-  "transcript":      "string — plain text with speaker labels"
+  "transcript":      "string — plain text with speaker labels",
+  "note":            "string — present only when the source fell back"
 }
 ```
 

@@ -71,7 +71,7 @@ func NewReadCmd() *cobra.Command {
 			case graph.RefEvent:
 				return readEvent(ctx, c, w, r, asJSON, showBody, cache, origID)
 			case graph.RefTranscript:
-				return readTranscriptRef(ctx, c, w, r, asJSON, outPath, profile, cmd.ErrOrStderr())
+				return readTranscriptRef(ctx, c, w, r, asJSON, outPath, profile)
 			case graph.RefUser:
 				return readUser(ctx, c, w, r, asJSON, cache, origID, profile)
 			case graph.RefMail:

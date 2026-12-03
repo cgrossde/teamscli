@@ -34,7 +34,8 @@ func TestClassifyTranscriptRef(t *testing.T) {
 		{"event", graph.Ref{Kind: graph.RefEvent, EventID: "AAMk1"}, transcriptRefEvent},
 		{"join url", graph.Ref{Kind: graph.RefMeeting, MeetingID: "https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc%40thread.v2/0"}, transcriptRefJoinURL},
 		{"event id as meeting", graph.Ref{Kind: graph.RefMeeting, MeetingID: "AAMk1"}, transcriptRefEvent},
-		{"online meeting id", graph.Ref{Kind: graph.RefMeeting, MeetingID: "MS1"}, transcriptRefOnlineMeetingID},
+		{"AQMk event id as meeting", graph.Ref{Kind: graph.RefMeeting, MeetingID: "AQMkADI2YWY"}, transcriptRefEvent},
+		{"online meeting id", graph.Ref{Kind: graph.RefMeeting, MeetingID: "MSo1"}, transcriptRefOnlineMeetingID},
 		{"unsupported", graph.Ref{Kind: graph.RefUser, UserID: "alice.smith@contoso.com"}, transcriptRefUnsupported},
 	}
 	for _, tt := range tests {
@@ -56,7 +57,7 @@ func TestChooseTranscriptSource(t *testing.T) {
 	eventRef := graph.Ref{Kind: graph.RefEvent, EventID: "AAMk1"}
 	chatRef := graph.Ref{Kind: graph.RefChat, ChatID: "19:abc@thread.v2"}
 	transcriptRef := graph.Ref{Kind: graph.RefTranscript, MeetingID: "MS1", TranscriptID: "t1"}
-	meetingRef := graph.Ref{Kind: graph.RefMeeting, MeetingID: "MS1"}
+	meetingRef := graph.Ref{Kind: graph.RefMeeting, MeetingID: "MSo1"}
 
 	tests := []struct {
 		name      string
@@ -201,6 +202,93 @@ func TestRenderTranscript(t *testing.T) {
 			t.Fatal("transcript must not be present with --vtt")
 		}
 	})
+
+	t.Run("plain note is last", func(t *testing.T) {
+		withNote := result
+		withNote.Note = "transcript scopes not granted; using browser source"
+		var buf bytes.Buffer
+		if err := renderTranscript(&buf, withNote, transcriptFetchFlags{}); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimRight(buf.String(), "\n"), "\n")
+		if last := lines[len(lines)-1]; !strings.HasPrefix(last, "note: ") {
+			t.Fatalf("note must be the last line, got %q\n%s", last, buf.String())
+		}
+	})
+
+	t.Run("json note field", func(t *testing.T) {
+		withNote := result
+		withNote.Note = "graph failed; using browser source"
+		var buf bytes.Buffer
+		if err := renderTranscript(&buf, withNote, transcriptFetchFlags{JSON: true}); err != nil {
+			t.Fatal(err)
+		}
+		var obj map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &obj); err != nil {
+			t.Fatalf("JSON must stay parseable with a note: %v\n%s", err, buf.String())
+		}
+		if obj["note"] != withNote.Note {
+			t.Fatalf("note = %v, want %q", obj["note"], withNote.Note)
+		}
+	})
+}
+
+func TestWriteTranscriptFile(t *testing.T) {
+	t.Run("new directory with trailing slash", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "new")
+		out := dir + string(os.PathSeparator)
+		if err := validateTranscriptOutPath(out); err != nil {
+			t.Fatal(err)
+		}
+		path, err := writeTranscriptFile(out, "hello", false, "2026-11-05-weekly-abc12345")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(path) != dir {
+			t.Fatalf("file %s not inside %s", path, dir)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "hello" {
+			t.Fatalf("unexpected file content %q err %v", data, err)
+		}
+	})
+
+	t.Run("two browser results get distinct names", func(t *testing.T) {
+		dir := t.TempDir() + string(os.PathSeparator)
+		first := transcriptResult{Topic: "Weekly", RecordingURL: "https://contoso-my.sharepoint.com/:v:/g/personal/alice/a", Plain: "one"}
+		second := transcriptResult{Topic: "Weekly", RecordingURL: "https://contoso-my.sharepoint.com/:v:/g/personal/alice/b", Plain: "two"}
+
+		p1, err := writeTranscriptFile(dir, first.Plain, false, transcriptFileBase(first))
+		if err != nil {
+			t.Fatal(err)
+		}
+		p2, err := writeTranscriptFile(dir, second.Plain, false, transcriptFileBase(second))
+		if err != nil {
+			t.Fatalf("second write to the same directory must succeed: %v", err)
+		}
+		if p1 == p2 {
+			t.Fatalf("both recordings mapped to %s", p1)
+		}
+	})
+
+	t.Run("refuses to overwrite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.txt")
+		if _, err := writeTranscriptFile(path, "one", false, "unused"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := writeTranscriptFile(path, "two", false, "unused"); err == nil {
+			t.Fatal("expected an overwrite refusal")
+		}
+	})
+
+	t.Run("validate rejects existing file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "x.txt")
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateTranscriptOutPath(path); err == nil {
+			t.Fatal("expected validation to reject an existing file")
+		}
+	})
 }
 
 func TestTranscriptSlug(t *testing.T) {
@@ -210,7 +298,7 @@ func TestTranscriptSlug(t *testing.T) {
 		"":                        "meeting",
 		"!!!":                     "meeting",
 		"a-b_c.d":                 "a-b-c-d",
-		"Über Café":               "ber-caf",
+		"Über Café":               "über-café",
 	}
 	for in, want := range tests {
 		if got := transcriptSlug(in); got != want {
