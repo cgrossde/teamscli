@@ -113,8 +113,17 @@ Releases are published on this repository (tag `v<version>`) and installed with 
 ```sh
 git tag v<version>
 git push origin master v<version>
-GITHUB_TOKEN=$(gh auth token) goreleaser release --clean   # build, sign, notarize, release, update the cask
+GITHUB_TOKEN=$(gh auth token) goreleaser release --clean --release-notes <notes.md>   # build, sign, notarize, release, update the cask
 ```
+
+Release notes are written by hand (keep the file outside the repo); `--release-notes` replaces goreleaser's commit list. Write them for someone who only installs teamscli and knows nothing of its internals:
+
+- One `##` section per user-visible change, titled by what the user gets ("Better people search"), not by internals ("Plane A").
+- Say what changed and what the user does about it, with the exact command. Explain any internal term in a few words or leave it out.
+- Mark behavior changes with **Changed:** and give the way back (e.g. the flag to pass).
+- Include upgrade steps when something needs action, and always the line `brew upgrade --cask cgrossde/tap/teamscli`.
+- End with `**Full Changelog**: https://github.com/cgrossde/teamscli/compare/<previous>...<this>`.
+- Title: `teamscli v<version>: <the one or two headline changes>`.
 
 - `scripts/local-sign.sh` is the goreleaser build hook that signs and notarizes each binary. It refuses to build an unsigned release; snapshot builds skip it.
 - Signing settings come from `~/.config/apple-release.env` on the release machine (shared with the other apps): the Developer ID identity and the App Store Connect API key for notarytool. Exported `LOCAL_SIGN_IDENTITY` / `NOTARY_*` variables override it.
