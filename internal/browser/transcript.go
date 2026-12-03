@@ -55,8 +55,6 @@ func NewChromeContext(ctx context.Context, profileDir string, headless bool) (co
 		chromedp.UserDataDir(profileDir),
 		chromedp.Flag("headless", headless),
 		chromedp.Flag("no-sandbox", true),
-		// false omits the switch; chromedp's default would enable the mock keychain.
-		chromedp.Flag("use-mock-keychain", false),
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 	)
 	// chromedp keeps one value per flag name, so the repeated
@@ -70,6 +68,9 @@ func NewChromeContext(ctx context.Context, profileDir string, headless bool) (co
 			// A false chromedp flag removes its default true switch. Passing
 			// the string "false" would leave the mock-keychain switch present.
 			opts = append(opts, chromedp.Flag(s.Name, false))
+		case s.Name == "disable-features":
+			// chromedp's default list already includes Translate; replacing
+			// it would drop the other features chromedp disables.
 		case s.Value == "":
 			opts = append(opts, chromedp.Flag(s.Name, true))
 		default:

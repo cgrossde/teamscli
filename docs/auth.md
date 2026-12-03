@@ -35,7 +35,7 @@ teamscli auth login [--profile <name>]
 ### Process
 
 1. Binds a local HTTP server on `127.0.0.1:3199`. Port 3199 is hardcoded — the app registration (`14d82eec-204b-4c2f-b7e8-296a70dab67e`) only permits this specific redirect URI. If another `teamscli auth login` is already in progress the bind fails immediately with a descriptive error.
-2. Launches Chrome with `--remote-debugging-port=9223` and corporate SSO certificate auto-selection (`--auto-select-certificate-for-urls` for `login.microsoftonline.com`). Uses a dedicated Chrome profile directory at `~/.config/teamscli/chrome-profile` so it does not interfere with the user's normal Chrome session. Port 9223 must be free — it is what the Plane A CDP flow (step 5a) connects to.
+2. Launches Chrome with `--remote-debugging-port=9223`. When `TEAMSCLI_CERT_ISSUER` holds the issuer CN of your corporate SSO client certificate (e.g. `Contoso Engineering SSO CA G2`), Chrome auto-selects that certificate (`--auto-select-certificate-for-urls` for the `login.microsoftonline.com`, `login.microsoft.com`, and `certauth.login.microsoftonline.com` hosts); unset, Chrome may show its certificate picker. The headless renewal and transcript/SharePoint sessions use the same setting. Uses a dedicated Chrome profile directory at `~/.config/teamscli/chrome-profile` so it does not interfere with the user's normal Chrome session. Port 9223 must be free — it is what the Plane A CDP flow (step 5a) connects to.
 3. Chrome binary search order (first match wins):
    - `CHROME_APP` environment variable (path to the `.app` bundle or binary)
    - `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome`
@@ -84,6 +84,10 @@ teamscli auth login --profile personal
 # Override Chrome binary (e.g. Canary)
 CHROME_APP="/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary" \
   teamscli auth login --profile work
+
+# Auto-select the corporate SSO client certificate (put the export in your shell profile)
+export TEAMSCLI_CERT_ISSUER="Contoso Engineering SSO CA G2"
+teamscli auth login --profile work
 ```
 
 ---

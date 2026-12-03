@@ -4,19 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 )
 
 // Conversation is a single chatsvc conversation entry.
-// Only entries with threadProperties.threadType == "chat" are returned
-// by ListAllConversations; channel threads ("space") and system streams
-// (notifications, call logs, etc.) are filtered out.
+// Only chats and meeting chats (threadProperties.threadType "chat" or
+// "meeting") are returned by ListAllConversations; channel threads ("space",
+// "topic") and system streams (notifications, call logs, etc.) are filtered out.
 type Conversation struct {
-	ID             string // full native thread ID
-	ProductType    string // "OneToOneChat" | "Chat" (group) — from threadProperties.productThreadType
-	Topic          string // from threadProperties.topic; "" for most 1:1 and some group chats
-	LastMessage    time.Time
+	ID          string // full native thread ID
+	ProductType string // "OneToOneChat" | "Chat" (group) | "Meeting" — from threadProperties.productThreadType
+	Topic       string // from threadProperties.topic; "" for most 1:1 and some group chats
+	LastMessage time.Time
 	// MemberMRIs is the set of member MRIs extracted from the thread ID (1:1 chats)
 	// or left empty for group chats. Format: "8:orgid:<guid>".
 	// Callers use the idcache to resolve display names from MRIs.
@@ -37,12 +38,12 @@ type rawConversationsResponse struct {
 // The actual JSON uses "type": "Conversation" (not "threadtype") and encodes
 // the chat-type discriminator inside threadProperties.threadType.
 type rawConversation struct {
-	ID   string `json:"id"`
-	Type string `json:"type"` // always "Conversation"
+	ID               string `json:"id"`
+	Type             string `json:"type"` // always "Conversation"
 	ThreadProperties struct {
-		ThreadType      string `json:"threadType"`      // "chat" | "space" | "meeting" | "streamofnotifications" | …
-		ProductType     string `json:"productThreadType"` // "OneToOneChat" | "Chat" | …
-		Topic           string `json:"topic"`
+		ThreadType  string `json:"threadType"`        // "chat" | "meeting" | "space" | "topic" | "streamofnotifications" | …
+		ProductType string `json:"productThreadType"` // "OneToOneChat" | "Chat" | …
+		Topic       string `json:"topic"`
 	} `json:"threadProperties"`
 	LastMessage struct {
 		// sequenceId is a millisecond timestamp in practice
@@ -50,13 +51,15 @@ type rawConversation struct {
 	} `json:"lastMessage"`
 }
 
-// maxConvPages is the guardrail for the backwardLink follow loop (8 × 500 = 4000 conversations).
-const maxConvPages = 8
+// maxConvPages is the guardrail for the backwardLink follow loop
+// (20 × 500 = 10000 conversations). Pages include channels and system
+// streams, and long-tenured accounts carry thousands of meeting threads.
+const maxConvPages = 20
 
-// ListAllConversations performs a full scan of every chat
-// (threadProperties.threadType == "chat") the signed-in user participates in
-// by following backwardLink pages. Channels, meetings, and system streams are
-// filtered out.
+// ListAllConversations performs a full scan of every chat and meeting chat
+// (threadProperties.threadType "chat" or "meeting") the signed-in user
+// participates in by following backwardLink pages. Channels and system
+// streams are filtered out.
 //
 // Member display names are NOT resolved here — the chatsvc conversations list
 // does not carry them. Callers that need display names should resolve MemberMRIs
@@ -80,7 +83,11 @@ func ListAllConversations(ctx context.Context, c *Client, profile string) ([]Con
 	const base = "https://teams.cloud.microsoft"
 
 	var all []Conversation
-	for i := 0; i < maxConvPages; i++ {
+	for i := 0; ; i++ {
+		if i == maxConvPages {
+			slog.Warn("conversation scan stopped at page limit; older chats are not searched", "pages", maxConvPages)
+			break
+		}
 		raw, err := c.GetRaw(ctx, path)
 		if err != nil {
 			return all, fmt.Errorf("fetch conversations page %d: %w", i+1, err)
@@ -92,7 +99,7 @@ func ListAllConversations(ctx context.Context, c *Client, profile string) ([]Con
 		}
 
 		for _, rc := range page.Conversations {
-			if rc.ThreadProperties.ThreadType != "chat" {
+			if tt := rc.ThreadProperties.ThreadType; tt != "chat" && tt != "meeting" {
 				continue
 			}
 

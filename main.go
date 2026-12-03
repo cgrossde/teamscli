@@ -27,7 +27,7 @@ var skillMD []byte
 
 // errAlreadyPresented is returned by RunE closures that have already written
 // their own error to the command's stderr writer. The root error handler
-// recognises it and does not print again.
+// recognises it and does not print again; the process still exits 1.
 var errAlreadyPresented = errors.New("already presented")
 
 // version is set at link time by goreleaser (-X main.version=...).
@@ -58,7 +58,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 		return nil
 	}
 	if errors.Is(err, errAlreadyPresented) {
-		return nil
+		return err
 	}
 	if errors.Is(err, context.Canceled) {
 		output.Print(stdout, stderr, output.Result{
@@ -485,7 +485,7 @@ func WrapWithPresenter(c *cobra.Command, finalOut, finalErr io.Writer) {
 		if jsonFlag != nil && jsonFlag.Value.String() == "true" {
 			if runErr != nil {
 				fmt.Fprintln(finalErr, runErr.Error())
-				return runErr
+				return errAlreadyPresented
 			}
 			fmt.Fprint(finalOut, captured)
 			return nil

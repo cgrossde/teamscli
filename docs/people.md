@@ -10,7 +10,9 @@ teamscli people <query> [--limit N]
 
 `<query>` is one display name, partial name, email/UPN, alias, or
 organization-specific identifier. Both `"First Last"` and `"Last, First"` are
-supported; no client-side name rewriting is performed.
+supported; no client-side name rewriting is performed. Unquoted words are
+joined, so `teamscli people Alice Smith` equals `teamscli people "Alice Smith"`.
+An empty query is rejected before any API call.
 
 ## Flags
 
@@ -33,9 +35,19 @@ supported; no client-side name rewriting is performed.
    `User.ReadBasic.All` scope.
 
 Results are deduplicated by AAD object ID. Hits present in both sources keep
-Plane A order and gain Graph fields such as `jobTitle`. Graph-only hits precede
-Plane-A-only hits so a precise Graph match is not hidden by noisy Plane A
-results. Plane A failure is visible on stderr and degrades to Graph-only.
+Plane A order and gain Graph fields such as `jobTitle`. Results are grouped by
+match quality, case-insensitive:
+
+1. **Exact** — display name, mail, or UPN equals the query. Keeps a precisely
+   named person from being hidden by noisy Plane A results.
+2. **Whole word** — every query word is a whole word of the display name or of
+   the mail/UPN local part. `smith` matches "Smith, Alice" and `dana.smith@…`,
+   not "Smithson" or "Smithers".
+3. **Other** — substring, alias, or fuzzy matches.
+
+Within a group: shared hits in Plane A order, then Plane-A-only, then
+Graph-only. Plane A gets 10 seconds; a failure or timeout is visible on stderr
+and degrades to Graph-only. A Graph failure likewise degrades to Plane-A-only.
 
 ## Query forms
 
@@ -54,12 +66,13 @@ user default is also 10; explicitly supplied `search --limit` overrides it.
 
 ### Plain text
 
-One block per user. Job title is shown in brackets when present. Each result includes a drill-down hint:
+One block per user. Job title and department are shown in brackets when present,
+so people with the same name can be told apart. Each result includes a drill-down hint:
 
 ```
-Alice Smith  alice.smith@contoso.com  [Senior Engineer]
+Alice Smith  alice.smith@contoso.com  [Senior Engineer · Platform]
     → teamscli read user:c94894b7
-Bob Jones  bob.jones@contoso.com
+Bob Jones  bob.jones@contoso.com  [Finance]
     → teamscli read user:ec6c3175
 
 [exit:0 | 280ms]
@@ -78,7 +91,8 @@ One NDJSON object per user. No `[exit:N | Xms]` footer.
   "displayName":       "string",
   "userPrincipalName": "string",
   "mail":              "string or empty",
-  "jobTitle":          "string or empty"
+  "jobTitle":          "string or empty",
+  "department":        "string or empty — Plane A, else Graph"
 }
 ```
 
@@ -94,8 +108,6 @@ type User struct {
     Department        string `json:"department,omitempty"`
 }
 ```
-
-Note: `department` is present in the struct but not emitted by the `people` command's JSON formatter, which selects only the five fields above.
 
 ## Examples
 

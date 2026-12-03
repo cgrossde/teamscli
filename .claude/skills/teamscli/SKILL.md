@@ -101,7 +101,7 @@ teamscli meetings recordings chat:46fe4bf4
 ### Activity
 ```sh
 teamscli activity                            # Teams bell-icon feed (incremental)
-teamscli activity --full --since 7d          # re-scan past week
+teamscli activity --since 7d                 # re-scan past week (resets the cursor)
 teamscli activity --type mention             # @mentions only
 teamscli activity --type calendar            # meeting invite notifications
 ```
@@ -136,7 +136,9 @@ login`, run `teamscli auth reauth`. Full-text `search`, `activity`, `live`,
 `search --chats`, and channel `history` require Plane A; user lookup degrades to
 Graph-only.
 
-**`search --chats` does a full conversation scan.** It walks every chat you're in (~1 s via Plane A, or falls back to 20 chats from Graph with a warning). Without Plane A the coverage is severely limited — run `auth reauth` first.
+**`search --chats` does a full conversation scan.** It walks every chat and meeting chat you're in (several seconds via Plane A, or falls back to 20 chats from Graph with a warning) and lists matches most recent first, up to `--limit` (default 25). Without Plane A the coverage is severely limited — run `auth reauth` first.
+
+**Failures exit non-zero.** Check `$?` (or the `[exit:N]` footer); `--json` errors go to stderr with exit 1.
 
 **Meeting chat date filters fall back silently.** Graph rejects `$filter` on meeting-type chat IDs. `history` detects this and drains pages client-side; no `--cursor` is available after that drain. Use a narrow `--since` window on high-volume meeting chats.
 

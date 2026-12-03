@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"time"
 
@@ -25,14 +26,15 @@ var listGraphChats = func(ctx context.Context, c *graph.Client) ([]graph.Chat, e
 	return chats, err
 }
 
-// searchChats prints chats whose display name, topic, or any member name
-// contains q (case-insensitive).
+// searchChats prints chats (including meeting chats) whose display name,
+// topic, or any member name contains q (case-insensitive), most recent first,
+// at most limit of them (limit <= 0 means all).
 //
 // Strategy:
 //  1. Try Plane A full-scan (all conversations, not just the most recent 20).
 //  2. On ErrPlaneANotAvailable (or any error), fall back to the Graph single-page
 //     scan and emit a warning to stderr so the degradation is visible.
-func searchChats(ctx context.Context, w io.Writer, c *graph.Client, q string,
+func searchChats(ctx context.Context, w io.Writer, c *graph.Client, q string, limit int,
 	asJSON bool, cache *idcache.Cache, origID bool, profile string) error {
 
 	ql := strings.ToLower(q)
@@ -40,7 +42,7 @@ func searchChats(ctx context.Context, w io.Writer, c *graph.Client, q string,
 	pc := planea.NewClient(profile)
 	convs, err := listAllConversations(ctx, pc, profile)
 	if err == nil {
-		return searchChatsPlaneA(w, ql, q, asJSON, cache, origID, convs)
+		return searchChatsPlaneA(w, ql, q, limit, asJSON, cache, origID, convs)
 	}
 
 	// Plane A unavailable or errored — fall back to Graph with a warning.
@@ -50,7 +52,7 @@ func searchChats(ctx context.Context, w io.Writer, c *graph.Client, q string,
 		fmt.Fprintf(w, "[stderr] searchChats: Plane A unavailable (%v); falling back to Graph (limited to 20 most-recent chats)\n", err)
 	}
 
-	return searchChatsGraph(ctx, w, c, ql, q, asJSON, cache, origID)
+	return searchChatsGraph(ctx, w, c, ql, q, limit, asJSON, cache, origID)
 }
 
 // convDisplayName returns a human-readable label for a Plane A Conversation.
@@ -109,12 +111,17 @@ func mriToGUID(mri string) string {
 func searchChatsPlaneA(
 	w io.Writer,
 	ql, q string,
+	limit int,
 	asJSON bool,
 	cache *idcache.Cache,
 	origID bool,
 	convs []planea.Conversation,
 ) error {
-	matched := 0
+	type match struct {
+		conv planea.Conversation
+		name string
+	}
+	var matches []match
 	scanned := len(convs)
 
 	for _, conv := range convs {
@@ -131,12 +138,20 @@ func searchChatsPlaneA(
 			})
 		}
 
-		haystack := convHaystack(conv, cache)
-		if !strings.Contains(haystack, ql) {
-			continue
+		if strings.Contains(convHaystack(conv, cache), ql) {
+			matches = append(matches, match{conv, name})
 		}
-		matched++
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		return matches[i].conv.LastMessage.After(matches[j].conv.LastMessage)
+	})
+	matched := len(matches)
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+	}
 
+	for _, m := range matches {
+		conv, name := m.conv, m.name
 		if asJSON {
 			if err := json.NewEncoder(w).Encode(map[string]any{
 				"id":          conv.ID,
@@ -164,6 +179,20 @@ func searchChatsPlaneA(
 			})
 		}
 		fmt.Fprintf(w, "no chats match %q (%d searched)\n", q, scanned)
+		return nil
+	}
+	if len(matches) < matched {
+		if asJSON {
+			return json.NewEncoder(w).Encode(map[string]any{
+				"_meta": map[string]any{
+					"matched": matched,
+					"shown":   len(matches),
+					"scanned": scanned,
+					"source":  "planea",
+				},
+			})
+		}
+		fmt.Fprintf(w, "— %d of %d matching chats shown (most recent first); narrow the query or raise --limit\n", len(matches), matched)
 	}
 	return nil
 }
@@ -173,6 +202,7 @@ func searchChatsGraph(
 	w io.Writer,
 	c *graph.Client,
 	ql, q string,
+	limit int,
 	asJSON bool,
 	cache *idcache.Cache,
 	origID bool,
@@ -187,6 +217,9 @@ func searchChatsGraph(
 		haystack := graph.ChatSearchHaystack(ch)
 		if !strings.Contains(haystack, ql) {
 			continue
+		}
+		if limit > 0 && matched == limit {
+			break
 		}
 		matched++
 

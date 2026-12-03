@@ -41,6 +41,16 @@ func TestClassifyTokenErr(t *testing.T) {
 	}
 }
 
+func TestRecover_ReturnsRememberedRenewalFailure(t *testing.T) {
+	renewErr := fmt.Errorf("%w: headless renewal failed", ErrInteractiveRequired)
+	m := &TokenManager{profile: "teamscli-test-renew-memo", renewErr: renewErr}
+	expired := &graph.TokenError{Status: 400, Code: "invalid_grant", AADSTS: []int{700084}}
+
+	if _, err := m.recover(context.Background(), ScopeSpaces, "rt", expired); !errors.Is(err, renewErr) {
+		t.Fatalf("got %v, want remembered renewal error", err)
+	}
+}
+
 func TestNeedsRenewal(t *testing.T) {
 	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	tests := []struct {

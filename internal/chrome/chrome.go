@@ -5,6 +5,7 @@ package chrome
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -17,8 +18,42 @@ import (
 // picker. It is repeated once per pattern in Switches.
 const AutoSelectCertificate = "auto-select-certificate-for-urls"
 
-// certIssuerFilter selects the corporate SSO client certificate.
-const certIssuerFilter = `"filter":{"ISSUER":{"CN":"Contoso Engineering SSO CA G2"}}`
+// CertIssuerEnv names the environment variable holding the issuer CN of the
+// corporate SSO client certificate (e.g. "Contoso Engineering SSO CA G2").
+// It is tenant-specific, so it is configured rather than built in.
+const CertIssuerEnv = "TEAMSCLI_CERT_ISSUER"
+
+// certHosts are the AAD hosts that request the client certificate.
+var certHosts = []string{
+	"https://login.microsoftonline.com",
+	"https://login.microsoft.com",
+	"https://certauth.login.microsoftonline.com",
+}
+
+// certSwitches returns one auto-select switch per AAD host for the issuer CN
+// in CertIssuerEnv, or none when it is unset.
+func certSwitches() []Switch {
+	cn := os.Getenv(CertIssuerEnv)
+	if cn == "" {
+		return nil
+	}
+	type issuer struct {
+		CN string `json:"CN"`
+	}
+	type filter struct {
+		Issuer issuer `json:"ISSUER"`
+	}
+	type rule struct {
+		Pattern string `json:"pattern"`
+		Filter  filter `json:"filter"`
+	}
+	out := make([]Switch, 0, len(certHosts))
+	for _, host := range certHosts {
+		v, _ := json.Marshal(rule{Pattern: host, Filter: filter{Issuer: issuer{CN: cn}}})
+		out = append(out, Switch{Name: AutoSelectCertificate, Value: string(v)})
+	}
+	return out
+}
 
 // Switch is one Chrome command-line switch. An empty Value is a boolean switch.
 type Switch struct {
@@ -39,11 +74,8 @@ func (s Switch) Arg() string {
 // Chrome must use the real login keychain, which holds the corporate client
 // certificate and the "Chrome Safe Storage" key that encrypts cookies.
 func Switches() []Switch {
-	return []Switch{
+	return append(certSwitches(), []Switch{
 		{Name: "use-mock-keychain", Value: "false"},
-		{Name: AutoSelectCertificate, Value: `{"pattern":"https://login.microsoftonline.com",` + certIssuerFilter + `}`},
-		{Name: AutoSelectCertificate, Value: `{"pattern":"https://login.microsoft.com",` + certIssuerFilter + `}`},
-		{Name: AutoSelectCertificate, Value: `{"pattern":"https://certauth.login.microsoftonline.com",` + certIssuerFilter + `}`},
 		{Name: "disable-component-update"},
 		{Name: "disable-background-networking"},
 		{Name: "no-first-run"},
@@ -51,7 +83,7 @@ func Switches() []Switch {
 		{Name: "disable-sync"},
 		{Name: "deny-permission-prompts"},
 		{Name: "disable-features", Value: "Translate"},
-	}
+	}...)
 }
 
 // ProfileDir is the Chrome user-data directory shared by all teamscli

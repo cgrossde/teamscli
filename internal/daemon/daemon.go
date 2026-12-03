@@ -8,6 +8,7 @@
 package daemon
 
 import (
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,15 +16,24 @@ import (
 	"strconv"
 	"strings"
 	"text/template"
+
+	"github.com/cgrossde/teamscli/internal/chrome"
 )
 
 const (
 	intervalSeconds = 45 * 60 // 45 minutes
 	logDir          = "~/Library/Logs/teamscli"
+	exConfig        = 78 // EX_CONFIG: launchd reports it when the program cannot be spawned
 )
 
 // plistTemplate is the launchd agent property list template.
-var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.0" encoding="UTF-8"?>
+var plistTemplate = template.Must(template.New("plist").Funcs(template.FuncMap{
+	"xml": func(s string) string {
+		var b strings.Builder
+		_ = xml.EscapeText(&b, []byte(s))
+		return b.String()
+	},
+}).Parse(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -49,6 +59,10 @@ var plistTemplate = template.Must(template.New("plist").Parse(`<?xml version="1.
 	<dict>
 		<key>PATH</key>
 		<string>{{.Path}}</string>
+		{{- if .CertIssuer}}
+		<key>{{.CertIssuerEnv}}</key>
+		<string>{{xml .CertIssuer}}</string>
+		{{- end}}
 	</dict>
 </dict>
 </plist>
@@ -61,6 +75,10 @@ type plistData struct {
 	Interval int
 	LogFile  string
 	Path     string
+	// CertIssuer is forwarded so the daemon's headless Chrome auto-selects
+	// the same client certificate as the installing shell.
+	CertIssuer    string
+	CertIssuerEnv string
 }
 
 // Label returns the launchd label for a given profile.
@@ -115,6 +133,9 @@ func Install(profile string) error {
 		Interval: intervalSeconds,
 		LogFile:  logFile,
 		Path:     os.Getenv("PATH"),
+
+		CertIssuer:    os.Getenv(chrome.CertIssuerEnv),
+		CertIssuerEnv: chrome.CertIssuerEnv,
 	}
 
 	var buf strings.Builder
@@ -249,9 +270,12 @@ func FormatStatus(s Status) string {
 	case !s.Loaded:
 		state = "not loaded by launchd"
 		hint = reinstall
-	case s.LastExit != 0:
-		state = fmt.Sprintf("last run failed (exit %d)", s.LastExit)
+	case s.LastExit == exConfig:
+		state = fmt.Sprintf("last run failed (exit %d: launchd could not start the program)", s.LastExit)
 		hint = reinstall
+	case s.LastExit != 0:
+		// An ordinary refresh failure (e.g. offline); the log has the cause.
+		state = fmt.Sprintf("last run failed (exit %d)", s.LastExit)
 	default:
 		state = "loaded"
 	}

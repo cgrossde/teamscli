@@ -72,7 +72,7 @@ func TestSearchChats_PlaneAMatch(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	if err := searchChats(context.Background(), &buf, nil, "gilbert", false, cache, false, "test-profile"); err != nil {
+	if err := searchChats(context.Background(), &buf, nil, "gilbert", 0, false, cache, false, "test-profile"); err != nil {
 		t.Fatalf("searchChats: %v", err)
 	}
 
@@ -103,6 +103,35 @@ func TestSearchChats_PlaneAMatch(t *testing.T) {
 	}
 }
 
+func TestSearchChats_PlaneAMostRecentFirstWithinLimit(t *testing.T) {
+	now := time.Now()
+	orig := listAllConversations
+	listAllConversations = func(_ context.Context, _ *planea.Client, _ string) ([]planea.Conversation, error) {
+		return []planea.Conversation{
+			{ID: "19:meeting_old@thread.v2", ProductType: "Meeting", Topic: "Car sync (old)", LastMessage: now.Add(-48 * time.Hour)},
+			{ID: "19:meeting_new@thread.v2", ProductType: "Meeting", Topic: "Car sync (new)", LastMessage: now},
+			{ID: "19:chat-mid@thread.v2", ProductType: "Chat", Topic: "Car team", LastMessage: now.Add(-time.Hour)},
+		}, nil
+	}
+	t.Cleanup(func() { listAllConversations = orig })
+
+	var buf bytes.Buffer
+	if err := searchChats(context.Background(), &buf, nil, "car", 2, false, nil, false, "test-profile"); err != nil {
+		t.Fatalf("searchChats: %v", err)
+	}
+	out := buf.String()
+	newIdx, midIdx := strings.Index(out, "Car sync (new)"), strings.Index(out, "Car team")
+	if newIdx < 0 || midIdx < 0 || newIdx > midIdx {
+		t.Errorf("want newest meeting then chat:\n%s", out)
+	}
+	if strings.Contains(out, "Car sync (old)") {
+		t.Errorf("match beyond --limit shown:\n%s", out)
+	}
+	if !strings.Contains(out, "2 of 3 matching chats shown") {
+		t.Errorf("missing truncation trailer:\n%s", out)
+	}
+}
+
 func TestSearchChats_PlaneAMemberMatch(t *testing.T) {
 	// Verify that a 1:1 chat matches when the other user's display name is in cache.
 	orig := listAllConversations
@@ -128,7 +157,7 @@ func TestSearchChats_PlaneAMemberMatch(t *testing.T) {
 	})
 
 	var buf bytes.Buffer
-	if err := searchChats(context.Background(), &buf, nil, "kaufmann", false, cache, false, "test-profile"); err != nil {
+	if err := searchChats(context.Background(), &buf, nil, "kaufmann", 0, false, cache, false, "test-profile"); err != nil {
 		t.Fatalf("searchChats: %v", err)
 	}
 
@@ -164,7 +193,7 @@ func TestSearchChats_PlaneAFallback(t *testing.T) {
 	t.Cleanup(func() { listGraphChats = origGraph })
 
 	var buf bytes.Buffer
-	if err := searchChats(context.Background(), &buf, nil, "kaufmann", false, nil, false, "test-profile"); err != nil {
+	if err := searchChats(context.Background(), &buf, nil, "kaufmann", 0, false, nil, false, "test-profile"); err != nil {
 		t.Fatalf("searchChats: %v", err)
 	}
 
@@ -185,7 +214,7 @@ func TestSearchChats_NoResults_PlainText(t *testing.T) {
 	t.Cleanup(func() { listAllConversations = orig })
 
 	var buf bytes.Buffer
-	if err := searchChats(context.Background(), &buf, nil, "xyz-no-such-chat", false, nil, false, "test-profile"); err != nil {
+	if err := searchChats(context.Background(), &buf, nil, "xyz-no-such-chat", 0, false, nil, false, "test-profile"); err != nil {
 		t.Fatalf("searchChats: %v", err)
 	}
 
@@ -204,7 +233,7 @@ func TestSearchChats_NoResults_JSON(t *testing.T) {
 	t.Cleanup(func() { listAllConversations = orig })
 
 	var buf bytes.Buffer
-	if err := searchChats(context.Background(), &buf, nil, "xyz-no-such-chat", true, nil, false, "test-profile"); err != nil {
+	if err := searchChats(context.Background(), &buf, nil, "xyz-no-such-chat", 0, true, nil, false, "test-profile"); err != nil {
 		t.Fatalf("searchChats: %v", err)
 	}
 

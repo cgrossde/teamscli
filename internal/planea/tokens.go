@@ -70,6 +70,9 @@ type TokenManager struct {
 	profile string
 	mu      sync.Mutex
 	cache   map[string]cachedToken // keyed by scope string
+	// renewErr is the first failed headless renewal in this process. Later
+	// scopes return it instead of launching Chrome again.
+	renewErr error
 }
 
 // NewTokenManager creates a TokenManager for the given profile.
@@ -159,12 +162,16 @@ func (m *TokenManager) recover(ctx context.Context, scope, usedRT string, refres
 		return graph.TokenResponse{}, fmt.Errorf("Plane A token refresh failed: %w — run: teamscli auth reauth --profile %s", refreshErr, m.profile)
 	}
 
+	if m.renewErr != nil {
+		return graph.TokenResponse{}, m.renewErr
+	}
 	if NeedsInteractive(m.profile) {
 		return graph.TokenResponse{}, interactiveErr(m.profile, refreshErr)
 	}
 	if _, err := renewSession(ctx, m.profile, func(e keychain.Entry) bool {
 		return e.PlaneARefreshToken == "" || e.PlaneARefreshToken == usedRT
 	}); err != nil {
+		m.renewErr = err
 		return graph.TokenResponse{}, err
 	}
 

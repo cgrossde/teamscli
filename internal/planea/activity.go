@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,17 +31,17 @@ type notifMetadata struct {
 }
 
 type rawNotification struct {
-	ID               string              `json:"id"`
-	Composetime      string              `json:"composetime"`
-	Originalarrival  string              `json:"originalarrivaltime"`
-	From             string              `json:"from"`   // full URL ending in MRI
-	Imdisplayname   string              `json:"imdisplayname"`
-	Properties       rawNotifProperties  `json:"properties"`
+	ID              string             `json:"id"`
+	Composetime     string             `json:"composetime"`
+	Originalarrival string             `json:"originalarrivaltime"`
+	From            string             `json:"from"` // full URL ending in MRI
+	Imdisplayname   string             `json:"imdisplayname"`
+	Properties      rawNotifProperties `json:"properties"`
 }
 
 type rawNotifProperties struct {
 	// activity is present on live notifications; nil on deleted notifications.
-	Activity  *rawNotifActivity `json:"activity"`
+	Activity *rawNotifActivity `json:"activity"`
 	// deletetime > 0 means the notification was superseded/deleted.
 	Deletetime int64 `json:"deletetime"`
 	// isread is the server-authoritative read state.
@@ -113,7 +114,7 @@ type NotificationItem struct {
 
 // NotificationsResult bundles the items and pagination state.
 type NotificationsResult struct {
-	Items    []NotificationItem
+	Items []NotificationItem
 	// NextCursor is the full syncState URL to pass on the next incremental call.
 	// Empty string means the server returned no continuation.
 	NextCursor string
@@ -214,6 +215,8 @@ func GetNotifications(ctx context.Context, c *Client, profile string, opts Notif
 		}
 		items = append(items, item)
 	}
+	// The feed is ordered by arrival, not by when the event happened.
+	sort.SliceStable(items, func(i, j int) bool { return items[i].Timestamp.After(items[j].Timestamp) })
 
 	return NotificationsResult{
 		Items:      items,
@@ -296,11 +299,11 @@ func (n NotificationItem) EventName() string {
 // SurfaceFromThreadID determines whether a sourceThreadId refers to a channel
 // or a chat by inspecting the thread ID suffix convention used by Teams.
 //
-//   "…@thread.tacv2"            → channel
-//   "…@thread.skype"            → legacy channel
-//   "…@unq.gbl.spaces"          → 1:1 or group DM chat
-//   "19:meeting_…@thread.v2"    → meeting chat
-//   anything else / empty       → "chat" (safe fallback)
+//	"…@thread.tacv2"            → channel
+//	"…@thread.skype"            → legacy channel
+//	"…@unq.gbl.spaces"          → 1:1 or group DM chat
+//	"19:meeting_…@thread.v2"    → meeting chat
+//	anything else / empty       → "chat" (safe fallback)
 func SurfaceFromThreadID(threadID string) string {
 	if threadID == "" {
 		return "chat"

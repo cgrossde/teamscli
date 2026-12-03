@@ -66,8 +66,11 @@ teamscli auth daemon status [--profile <profile>]
 
 Prints profile, state, refresh interval, plist path, and log path. State is one
 of `running (pid N)`, `loaded`, `last run failed (exit N)`,
-`not loaded by launchd`, or `broken — binary not found: <path>`. Broken/failed
-states include a stop-and-start recovery command.
+`not loaded by launchd`, or `broken — binary not found: <path>`. A stop-and-start
+recovery command is shown only when reinstalling helps: a missing binary, an
+agent launchd has not loaded, or exit 78 (launchd could not start the program).
+Other non-zero exits are ordinary refresh failures, such as being offline; check
+the log.
 
 ### daemon logs
 
@@ -116,7 +119,9 @@ refresh is not retried until the next 45-minute tick.
 
 The `PATH` environment variable is captured from the installing shell and
 embedded in the plist so that `teamscli` resolves correctly even when launchd's
-default environment differs.
+default environment differs. `TEAMSCLI_CERT_ISSUER` (see `docs/auth.md`) is
+embedded too when set, so headless renewal auto-selects the same client
+certificate. Rerun `teamscli auth daemon start` after changing either.
 
 ## Output format
 

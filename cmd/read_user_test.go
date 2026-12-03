@@ -35,6 +35,7 @@ var (
 		ObjectID:          "11112222-3333-4444-5555-666677778888",
 	}
 
+	// Every person is distinct, so each assertion identifies one entry.
 	testOrg = []planea.OrgChartEntry{
 		// Direct reports (ManagerLevel == 0) — sorted first by FetchOrgChart.
 		{
@@ -43,8 +44,8 @@ var (
 			Email:             "carol.chen@contoso.com",
 			JobTitle:          "Example Title",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
-			ObjectID:          "11112222-3333-4444-5555-666677778888",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000003",
+			ObjectID:          "00000000-0000-0000-0000-000000000003",
 			ManagerLevel:      0,
 		},
 		{
@@ -52,37 +53,37 @@ var (
 			UserPrincipalName: "bob.jones@contoso.com",
 			Email:             "bob.jones@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
-			ObjectID:          "11112222-3333-4444-5555-666677778888",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000002",
+			ObjectID:          "00000000-0000-0000-0000-000000000002",
 			ManagerLevel:      0,
 		},
 		// Manager chain (level >= 1).
 		{
-			DisplayName:       "Bob Jones",
-			UserPrincipalName: "bob.jones@contoso.com",
-			Email:             "bob.jones@contoso.com",
+			DisplayName:       "Dave Brown",
+			UserPrincipalName: "dave.brown@contoso.com",
+			Email:             "dave.brown@contoso.com",
 			JobTitle:          "Example Title",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
-			ObjectID:          "11112222-3333-4444-5555-666677778888",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000004",
+			ObjectID:          "00000000-0000-0000-0000-000000000004",
 			ManagerLevel:      1,
 		},
 		{
-			DisplayName:       "Carol Chen",
-			UserPrincipalName: "carol.chen@contoso.com",
-			Email:             "carol.chen@contoso.com",
+			DisplayName:       "Erin Davis",
+			UserPrincipalName: "erin.davis@contoso.com",
+			Email:             "erin.davis@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
-			ObjectID:          "11112222-3333-4444-5555-666677778888",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000005",
+			ObjectID:          "00000000-0000-0000-0000-000000000005",
 			ManagerLevel:      2,
 		},
 		{
-			DisplayName:       "Alice Smith",
-			UserPrincipalName: "alice.smith@contoso.com",
-			Email:             "alice.smith@contoso.com",
+			DisplayName:       "Frank Wilson",
+			UserPrincipalName: "frank.wilson@contoso.com",
+			Email:             "frank.wilson@contoso.com",
 			Department:        "Example Department",
-			MRI:               "8:orgid:00000000-0000-0000-0000-000000000001",
-			ObjectID:          "11112222-3333-4444-5555-666677778888",
+			MRI:               "8:orgid:00000000-0000-0000-0000-000000000006",
+			ObjectID:          "00000000-0000-0000-0000-000000000006",
 			ManagerLevel:      3,
 		},
 	}
@@ -104,20 +105,23 @@ func TestRenderUserText_FullProfile(t *testing.T) {
 	// Manager chain header and entries.
 	// testOrg has levels 1, 2, 3 → maxLevel=3 → dist: 1→L2, 2→L1, 3→Board.
 	mustContain(t, out, "Manager chain (closest first):")
-	mustContain(t, out, "Board:")
-	mustContain(t, out, "alice.smith@contoso.com") // level 3 = Board
-	mustContain(t, out, "L1:")
-	mustContain(t, out, "carol.chen@contoso.com") // level 2 = L1
-	mustContain(t, out, "L2:")
-	mustContain(t, out, "bob.jones@contoso.com") // level 1 = L2
+	mustHaveLine(t, out, "Board:", "frank.wilson@contoso.com")
+	mustHaveLine(t, out, "L1:", "erin.davis@contoso.com")
+	mustHaveLine(t, out, "L2:", "dave.brown@contoso.com")
 
 	// Direct reports section.
-	mustContain(t, out, "Direct reports (2):")
-	mustContain(t, out, "carol.chen@contoso.com")
-	mustContain(t, out, "bob.jones@contoso.com")
+	reports := out[strings.Index(out, "Direct reports (2):"):]
+	mustContain(t, reports, "Carol Chen")
+	mustContain(t, reports, "carol.chen@contoso.com")
+	mustContain(t, reports, "Bob Jones")
+	mustContain(t, reports, "bob.jones@contoso.com")
+	mustNotContain(t, reports, "dave.brown@contoso.com")
 
-	// Drill-down hint (short ID form).
-	mustContain(t, out, "→ teamscli read user:")
+	// Every org row drills down to that person, never to the subject.
+	mustHaveLine(t, out, "L2:", "→ teamscli read user:"+idcache.ShortID("00000000-0000-0000-0000-000000000004"))
+	mustHaveLine(t, out, "Board:", "→ teamscli read user:"+idcache.ShortID("00000000-0000-0000-0000-000000000006"))
+	mustHaveLine(t, reports, "Carol Chen", "→ teamscli read user:"+idcache.ShortID("00000000-0000-0000-0000-000000000003"))
+	mustNotContain(t, out, "read user:"+idcache.ShortID(testUser.ID))
 }
 
 func TestRenderUserText_NoOrgChart(t *testing.T) {
@@ -132,9 +136,6 @@ func TestRenderUserText_NoOrgChart(t *testing.T) {
 	// Org sections must be absent.
 	mustNotContain(t, out, "Manager chain")
 	mustNotContain(t, out, "Direct reports")
-
-	// Drill-down hint still present.
-	mustContain(t, out, "→ teamscli read user:")
 }
 
 func TestRenderUserJSON_FullProfile(t *testing.T) {
@@ -221,6 +222,18 @@ func mustContain(t *testing.T, haystack, needle string) {
 	if !strings.Contains(haystack, needle) {
 		t.Errorf("output missing %q\n\nfull output:\n%s", needle, haystack)
 	}
+}
+
+// mustHaveLine asserts that one output line starts with prefix (after
+// indentation) and contains want.
+func mustHaveLine(t *testing.T, out, prefix, want string) {
+	t.Helper()
+	for line := range strings.SplitSeq(out, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), prefix) && strings.Contains(line, want) {
+			return
+		}
+	}
+	t.Errorf("no line starting with %q contains %q\n\nfull output:\n%s", prefix, want, out)
 }
 
 func mustNotContain(t *testing.T, haystack, needle string) {

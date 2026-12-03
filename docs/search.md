@@ -94,13 +94,16 @@ teamscli search "deploy" --in team:e10a8b3d/channel:5517cd71
 Runs Graph `/users?$search=` and Teams Plane A `searchV2` concurrently and
 always merges by AAD object ID. `searchV2` contributes Teams relevance, aliases,
 and organization-specific identifiers; Graph contributes robust display-name,
-mail, and UPN matching. Non-user Plane A rows are dropped. A Plane A failure
-prints one warning and continues with Graph.
+mail, and UPN matching. Non-user Plane A rows are dropped. Exact matches come
+first, then whole-word matches (`smith` ranks "Smith, Alice" above "Smithers"),
+then the rest; within each group shared hits keep Plane A order, then
+Plane-A-only, then Graph-only (details in `docs/people.md`). A Plane A failure
+or 10-second timeout prints one warning and continues with Graph.
 
 The default limit is 10. An explicit `--limit N` is respected. This is the same
 lookup and formatter as `teamscli people`.
 
-Plain text: one line per user — display name, UPN, and email. Each result emits:
+Plain text: one line per user — display name, UPN, email, and `[job title · department]` when known. Each result emits:
 ```
   → teamscli read user:<8hex>
 ```
@@ -123,13 +126,15 @@ With `--team <id>`: only that team's channels are fetched, which is significantl
 
 ### `--chats` — chat search
 
-Performs a full scan across every conversation the signed-in user participates in — group chats and 1:1 DMs; channel threads are excluded. Match is case-insensitive substring against the chat topic plus every member's display name.
+Performs a full scan across every conversation the signed-in user participates in — group chats, 1:1 DMs, and meeting chats; channel threads are excluded. Match is case-insensitive substring against the chat topic plus every member's display name. Matches are listed most recent first, at most `--limit` (default 25).
 
-The full-scan path uses the Plane A `chatsvc` endpoint (`/api/chatsvc/<region>/v1/users/ME/conversations?pageSize=500`) and returns within ~1 s for typical accounts. All conversations walked (matched or not) are upserted into the local id cache as a side effect, so a subsequent `teamscli id chat:<short>` resolves without a network call.
+The full-scan path uses the Plane A `chatsvc` endpoint (`/api/chatsvc/<region>/v1/users/ME/conversations?pageSize=500`). It follows up to 20 pages (10,000 conversations, including channels and system streams) and logs a warning if it stops at that limit. Accounts with thousands of meeting chats take several seconds (~10 s for ~4,000 conversations). All conversations walked (matched or not) are upserted into the local id cache as a side effect, so a subsequent `teamscli id chat:<short>` resolves without a network call.
 
 Profiles without a Plane A token fall back to the most recent 20 chats (via Graph `/me/chats?$top=20`) and emit a warning to stderr. Run `teamscli auth reauth` to acquire a Plane A token and enable full-scan.
 
 If no chat matches, plain-text output is `no chats match "<query>" (N searched)` where N is the total count inspected. In `--json` mode a `{"_meta": {"matched": 0, "scanned": N, "source": "planea"|"graph"}}` trailer is emitted instead.
+
+When more chats match than `--limit`, plain text ends with `— N of M matching chats shown (most recent first); narrow the query or raise --limit` and JSON ends with `{"_meta": {"matched": M, "shown": N, "scanned": S, "source": "planea"}}`.
 
 Matching chats emit:
 ```
@@ -147,7 +152,7 @@ Matching chats emit:
 ```
 Alice Smith  alice.smith@contoso.com
     → teamscli read user:c94894b7
-Bob Jones  bob.jones@contoso.com  [Engineering Manager]
+Bob Jones  bob.jones@contoso.com  [Engineering Manager · Platform]
     → teamscli read user:ec6c3175
 
 [exit:0 | 312ms]
@@ -204,7 +209,8 @@ Pass `next_offset` as `--cursor` to retrieve the next page.
   "displayName":       "Alice Smith",
   "userPrincipalName": "alice.smith@contoso.com",
   "mail":              "alice.smith@contoso.com",
-  "jobTitle":          "Senior Engineer"
+  "jobTitle":          "Senior Engineer",
+  "department":        "Platform"
 }
 ```
 

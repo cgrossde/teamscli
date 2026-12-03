@@ -237,14 +237,15 @@ func AuthRefresh(profile string) (string, error) {
 	// Plane A is non-fatal. Renewal runs even for entries without a Plane A
 	// token, which heals profiles whose token was lost.
 	ctx := context.Background()
-	renewed, err := planea.RenewIfAging(ctx, profile, planeARenewAge)
+	tm := planea.NewTokenManager(profile)
+	renewed, err := tm.RenewIfAging(ctx, planeARenewAge)
 	switch {
 	case err != nil:
 		fmt.Fprintf(&sb, "\nPlane A renewal: %v", err)
 	case renewed:
 		fmt.Fprintf(&sb, "\nPlane A: session renewed in headless Chrome")
 	}
-	if planeAErrs := refreshPlaneAScopes(ctx, planea.NewTokenManager(profile)); planeAErrs != "" {
+	if planeAErrs := refreshPlaneAScopes(ctx, tm); planeAErrs != "" {
 		fmt.Fprintf(&sb, "\nPlane A refresh: %s", planeAErrs)
 	} else {
 		fmt.Fprintf(&sb, "\nPlane A: refreshed")

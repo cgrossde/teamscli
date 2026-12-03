@@ -14,7 +14,7 @@ teamscli activity [flags]
 
 | Flag | Default | Description |
 |---|---|---|
-| `--since <date>` | (none) | Show only activity at or after this date (full-scan only; ignored when using cursor) |
+| `--since <date>` | (none) | Rescan activity at or after this date. Implies `--full` (the persisted cursor is ignored and reset) unless `--cursor` is given. |
 | `--unread` | false | Show only items where `isRead` is false |
 | `--type <kind>` | all types | Filter to one activity type. Repeatable. Values: `mention`, `reply`, `reaction`, `call`, `calendar`, `message` |
 | `--full` | false | Ignore the persisted cursor; re-scan from `--since`. Saves the new cursor position when done. |
@@ -55,7 +55,7 @@ teamscli activity [flags]
 
 **`subtype` values observed** (the raw server field):
 - `like`, `heart`, `laugh`, `surprised`, `sad`, `angry` — for `reaction`
-- `privateMeetingCreated`, `privateMeetingUpdated`, `privateMeetingForwarded`, `privateMeetingCanceled`, `delegateMeetingUpdated` — for `calendar`
+- `privateMeetingCreated`, `privateMeetingUpdated`, `privateMeetingForwarded`, `privateMeetingCanceled`, `delegateMeetingCreated`, `delegateMeetingUpdated` — for `calendar`. Unmapped calendar subtypes render as `calendar: <words>` (e.g. `calendar: private meeting rescheduled`).
 - `missedCall` — for `call`
 
 **Surface detection** is derived from `sourceThreadId`:
@@ -66,7 +66,9 @@ teamscli activity [flags]
 
 Each run persists the server's `syncState` cursor to `~/.config/teamscli/<profile>/activity-cursor.json`. The next run sends this cursor back, returning only notifications since the last call.
 
-`--full` re-scans from `--since` and resets the cursor to current head, so the next incremental run picks up from that point.
+`--full` (implied by `--since`) re-scans from `--since` and resets the cursor to current head, so the next incremental run picks up from that point.
+
+Items are sorted newest first by event time; the feed itself is ordered by arrival. When nothing is returned, plain text says so: `no new activity since the last run` (with a `→ teamscli activity --since 7d` hint) for an incremental run, `no activity in the requested window` for a rescan.
 
 If the server rejects the cursor (stale, corrupted, or from a different profile):
 ```
@@ -189,7 +191,7 @@ or `"has_more": false` when there are no more items.
 teamscli activity
 
 # Re-scan the past 7 days, reset cursor to current head
-teamscli activity --full --since 7d
+teamscli activity --since 7d
 
 # Show only unread items
 teamscli activity --unread

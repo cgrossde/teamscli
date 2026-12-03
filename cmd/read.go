@@ -533,8 +533,8 @@ func renderUserText(w io.Writer, u graph.User, prof planea.ShortProfile, org []p
 			if e.Department != "" {
 				dept = "  [" + e.Department + "]"
 			}
-			fmt.Fprintf(w, "  %-*s %-*s %s%s\n",
-				prefixWidth, prefix, maxName, e.DisplayName, e.Email, dept)
+			fmt.Fprintf(w, "  %-*s %-*s %s%s%s\n",
+				prefixWidth, prefix, maxName, e.DisplayName, e.Email, dept, orgEntryHint(e, origID))
 		}
 	}
 
@@ -551,11 +551,18 @@ func renderUserText(w io.Writer, u graph.User, prof planea.ShortProfile, org []p
 			if e.Department != "" {
 				dept = "  [" + e.Department + "]"
 			}
-			fmt.Fprintf(w, "  %-*s %s%s\n", maxName, e.DisplayName, e.Email, dept)
+			fmt.Fprintf(w, "  %-*s %s%s%s\n", maxName, e.DisplayName, e.Email, dept, orgEntryHint(e, origID))
 		}
 	}
+}
 
-	fmt.Fprintf(w, "    → teamscli read user:%s\n", shortRef(u.ID, origID))
+// orgEntryHint returns the inline drill-down for one org-chart row, or "" when
+// the entry carries no object ID.
+func orgEntryHint(e planea.OrgChartEntry, origID bool) string {
+	if e.ObjectID == "" {
+		return ""
+	}
+	return "  → teamscli read user:" + shortRef(e.ObjectID, origID)
 }
 
 // renderUserJSON writes a JSON object for the user, as a strict superset of

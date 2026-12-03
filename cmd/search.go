@@ -407,7 +407,7 @@ use their documented source.`,
 				case qChans != "":
 					return searchChannels(ctx, w, client, qChans, teamID, asJSON, cache, origID)
 				default: // qChats
-					return searchChats(ctx, w, client, qChats, asJSON, cache, origID, profile)
+					return searchChats(ctx, w, client, qChats, limit, asJSON, cache, origID, profile)
 				}
 			}
 

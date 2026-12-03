@@ -40,17 +40,25 @@ const reacquireTimeout = 45 * time.Second
 // RenewIfAging renews the Plane A session in headless Chrome when the stored
 // refresh token is missing or was acquired more than maxAge ago. It ignores
 // the needs-interactive flag: a login_required may be transient (certificate
-// or keychain briefly unavailable), so every daemon run retries.
-func RenewIfAging(ctx context.Context, profile string, maxAge time.Duration) (renewed bool, err error) {
-	e, err := keychain.Load(profile)
+// or keychain briefly unavailable), so every daemon run retries. A failure is
+// remembered, so later GetToken calls on m do not launch Chrome again.
+func (m *TokenManager) RenewIfAging(ctx context.Context, maxAge time.Duration) (renewed bool, err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	e, err := keychain.Load(m.profile)
 	if err != nil {
-		return false, fmt.Errorf("load keychain entry for profile %q: %w", profile, err)
+		return false, fmt.Errorf("load keychain entry for profile %q: %w", m.profile, err)
 	}
 	aging := func(e keychain.Entry) bool { return needsRenewal(e, maxAge, time.Now()) }
 	if !aging(e) {
 		return false, nil
 	}
-	return renewSession(ctx, profile, aging)
+	renewed, err = renewSession(ctx, m.profile, aging)
+	if err != nil {
+		m.renewErr = err
+	}
+	return renewed, err
 }
 
 // needsRenewal reports whether e's Plane A refresh token should be replaced.
@@ -64,7 +72,11 @@ func needsRenewal(e keychain.Entry, maxAge time.Duration, now time.Time) bool {
 // another process renewed in the meantime, no Chrome is launched. The caller
 // must not hold the keychain lock (lock order is Chrome → keychain).
 func renewSession(ctx context.Context, profile string, stale func(keychain.Entry) bool) (renewed bool, err error) {
-	unlock, err := chrome.Lock(ctx, nil)
+	unlock, err := chrome.Lock(ctx, func() {
+		if Progress != nil {
+			fmt.Fprintln(Progress, "waiting for another teamscli Chrome session…")
+		}
+	})
 	if err != nil {
 		return false, err
 	}
@@ -118,7 +130,7 @@ func reacquireHeadless(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("generate Plane A PKCE verifier: %w", err)
 	}
-	fragment, err := captureRedirectFragment(ctx, buildPlaneAAuthorizeURL(ScopeSpaces, challenge))
+	fragment, err := captureRedirectFragment(ctx, chrome.ProfileDir(), buildPlaneAAuthorizeURL(ScopeSpaces, challenge))
 	if err != nil {
 		return "", err
 	}
@@ -129,14 +141,15 @@ func reacquireHeadless(ctx context.Context) (string, error) {
 	return exchangePlaneACode(ctx, code, verifier, ScopeSpaces)
 }
 
-// captureRedirectFragment navigates headless Chrome to authURL and returns the
-// fragment of the final redirect to planeARedirectURI. That request is paused
-// and failed, so the Teams web app (and its prompts) never loads.
-func captureRedirectFragment(ctx context.Context, authURL string) (string, error) {
+// captureRedirectFragment navigates headless Chrome on profileDir to authURL
+// and returns the fragment of the final redirect to planeARedirectURI. That
+// request is paused and failed, so the Teams web app (and its prompts) never
+// loads.
+func captureRedirectFragment(ctx context.Context, profileDir, authURL string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, reacquireTimeout)
 	defer cancel()
 
-	cdpCtx, cdpCancel, err := browser.NewChromeContext(ctx, chrome.ProfileDir(), true)
+	cdpCtx, cdpCancel, err := browser.NewChromeContext(ctx, profileDir, true)
 	if err != nil {
 		return "", fmt.Errorf("start headless Chrome: %w", err)
 	}

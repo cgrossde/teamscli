@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/cgrossde/teamscli/internal/graph"
@@ -18,8 +19,14 @@ func personText(w io.Writer, u graph.User, origID bool) {
 	if u.Mail != "" && u.Mail != u.UserPrincipalName {
 		fmt.Fprintf(w, "  %s", u.Mail)
 	}
-	if u.JobTitle != "" {
-		fmt.Fprintf(w, "  [%s]", u.JobTitle)
+	var tags []string
+	for _, v := range []string{u.JobTitle, u.Department} {
+		if v != "" {
+			tags = append(tags, v)
+		}
+	}
+	if len(tags) > 0 {
+		fmt.Fprintf(w, "  [%s]", strings.Join(tags, " · "))
 	}
 	fmt.Fprintln(w)
 	if origID {
@@ -37,6 +44,7 @@ func personJSON(w io.Writer, u graph.User) error {
 		"userPrincipalName": u.UserPrincipalName,
 		"mail":              u.Mail,
 		"jobTitle":          u.JobTitle,
+		"department":        u.Department,
 	})
 }
 
@@ -83,10 +91,10 @@ aliases, and organization-specific identifiers. search --users uses the same loo
   teamscli people alice.smith@contoso.com
   teamscli people "Alice Smith" --limit 5`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				return fmt.Errorf("usage: teamscli people <query>")
+			query := strings.TrimSpace(strings.Join(args, " "))
+			if query == "" {
+				return fmt.Errorf("missing query — usage: teamscli people <name|email|alias>")
 			}
-			query := args[0]
 
 			if profile == "" {
 				var err error

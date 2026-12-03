@@ -123,9 +123,12 @@ func TestListAllConversations_Decodes(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// "space" and "meeting" entries must be filtered — only the 2 "chat" entries remain.
-	if len(convs) != 2 {
-		t.Fatalf("got %d conversations, want 2", len(convs))
+	// The "space" entry is filtered; the 2 chats and the meeting chat remain.
+	if len(convs) != 3 {
+		t.Fatalf("got %d conversations, want 3", len(convs))
+	}
+	if convs[1].ProductType != "Meeting" || convs[1].Topic != "Standup" {
+		t.Errorf("meeting chat = %+v, want Meeting/Standup", convs[1])
 	}
 
 	// First conversation: group chat with topic.
@@ -147,8 +150,8 @@ func TestListAllConversations_Decodes(t *testing.T) {
 		t.Errorf("alpha.LastMessage = %v, want %v", alpha.LastMessage, want)
 	}
 
-	// Second conversation: 1:1 DM — MRIs extracted from ID.
-	dm := convs[1]
+	// Last conversation: 1:1 DM — MRIs extracted from ID.
+	dm := convs[2]
 	if dm.ProductType != "OneToOneChat" {
 		t.Errorf("dm.ProductType = %q, want OneToOneChat", dm.ProductType)
 	}

@@ -124,18 +124,19 @@ Company:      Example Corp
 MRI:          8:orgid:00000000-0000-0000-0000-00000000aaaa
 
 Manager chain (closest first):
-  L2:    Roe, Richard  richard.roe@example.com  [Example Department]
-  L1:    Lin, Alex     alex.lin@example.com     [Example Department]
-  Board: Kim, Sam      sam.kim@example.com      [Example Department]
+  L2:    Roe, Richard  richard.roe@example.com  [Example Department]  → teamscli read user:5d1e2f3a
+  L1:    Lin, Alex     alex.lin@example.com     [Example Department]  → teamscli read user:9b8c7d6e
+  Board: Kim, Sam      sam.kim@example.com      [Example Department]  → teamscli read user:1a2b3c4d
 
 Direct reports (2):
-  Doe, John   john.doe@example.com  [Example Department]
-  Roe, Mary   mary.roe@example.com  [Example Department]
-
-    → teamscli read user:jane.doe@example.com
+  Doe, John   john.doe@example.com  [Example Department]  → teamscli read user:c94894b7
+  Roe, Mary   mary.roe@example.com  [Example Department]  → teamscli read user:ec6c3175
 ```
 
-When Plane A is unavailable (no cached snapshot or token error), the output contains only the four basic Graph fields (`Name`, `UPN`, `Mail`, optional `Title`) and the drill-down hint.
+Levels count down from the Board (`L1` = one below the Board); the first line
+is the direct manager. Every row ends with a drill-down to that person.
+
+When Plane A is unavailable (no cached snapshot or token error), the output contains only the four basic Graph fields (`Name`, `UPN`, `Mail`, optional `Title`).
 
 ### `mail:<id>` — plain text
 

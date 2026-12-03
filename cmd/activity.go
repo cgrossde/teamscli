@@ -62,7 +62,8 @@ Activity types: mention, reply, reaction, call, appCard (calendar/app), message.
 By default all types are returned. Use --type to narrow.
 
 Cursor-based incremental fetch: each run advances a persisted cursor so the
-next run returns only new notifications. Use --full to rescan from --since.
+next run returns only new notifications. --since (or --full) rescans the
+window instead and resets the cursor to the current position. Newest first.
 
 Requires Plane A credentials. Run: teamscli auth reauth`,
 		Example: `  teamscli activity
@@ -88,6 +89,11 @@ Requires Plane A credentials. Run: teamscli auth reauth`,
 				}
 			}
 
+			// --since asks for a time window, which only a full scan honours;
+			// the persisted cursor would return just what arrived since the last run.
+			if sinceStr != "" && cursor == "" {
+				full = true
+			}
 			resolvedCursor := cursor
 			if resolvedCursor == "" && !full {
 				var err error
@@ -161,6 +167,15 @@ Requires Plane A credentials. Run: teamscli auth reauth`,
 				}
 			}
 
+			if n == 0 && !asJSON {
+				if full {
+					fmt.Fprintln(w, "no activity in the requested window")
+				} else {
+					fmt.Fprintln(w, "no new activity since the last run")
+					fmt.Fprintln(w, "→ teamscli activity --since 7d")
+				}
+			}
+
 			if asJSON {
 				pag := map[string]any{"has_more": false}
 				if result.NextCursor != "" {
@@ -179,7 +194,7 @@ Requires Plane A credentials. Run: teamscli auth reauth`,
 	cmd.Flags().StringVar(&profile, "profile", "", "credential profile to use")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit NDJSON output")
 	cmd.Flags().BoolVar(&unread, "unread", false, "show only unread items")
-	cmd.Flags().StringVar(&sinceStr, "since", "", "only show activity after this date (today, yesterday, YYYY-MM-DD, Nd/Nw/Nm)")
+	cmd.Flags().StringVar(&sinceStr, "since", "", "rescan activity after this date, ignoring the persisted cursor (today, yesterday, YYYY-MM-DD, Nd/Nw/Nm)")
 	cmd.Flags().BoolVar(&origID, "orig-id", false, "use native IDs instead of short IDs in output hints")
 	cmd.Flags().BoolVar(&full, "full", false, "ignore persisted cursor; re-scan from --since")
 	cmd.Flags().StringArrayVar(&typeFilter, "type", nil, "filter to activity type(s): mention, reply, reaction, call, calendar, message (repeatable)")

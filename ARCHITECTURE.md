@@ -461,15 +461,15 @@ Full field documentation is in each command's doc file under `docs/`. Quick refe
 | `teams list --json` | `id`, `short_id`, `displayName`, `description` | none |
 | `channels list --json` | `id`, `short_id`, `displayName`, `membershipType`, `teamId` | none |
 | `chats list --json` | `id`, `short_id`, `chatType`, `topic`, `displayName`, `lastUpdatedDateTime`, `participants` | `_pagination` when more exist |
-| `people --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle` | none |
+| `people --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle`, `department` | none |
 | `history --json` | `id`, `type`, `from`, `createdDateTime`, `body`, `attachments?`, `reactions?`, `replyToId?`, `blobs?[]` | `_pagination` when more exist |
 | `read user: --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle`; Plane A additions when available: `department?`, `officeLocation?`, `companyName?`, `givenName?`, `surname?`, `mri?`, `manager_chain?[]`, `direct_reports?[]` — see `docs/read.md` | none |
 | `read <message-ref> --json` | `id`, `type`, `from`, `createdDateTime`, `body`, `attachments?`, `reactions?`, `replyToId?`, `blobs?[]` | none (NDJSON: root first, then replies) |
 | `read blob: --json` | `id` (`blob:<8hex>`), `source`, `url`, `name`, `path`, `bytes` | none |
-| `search --users --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle` | none |
+| `search --users --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle`, `department` | none |
 | `search --teams --json` | `id`, `short_id`, `displayName` | none |
 | `search --channels --json` | `channelId`, `short_id`, `displayName`, `teamId`, `ref` | none |
-| `search --chats --json` | `id`, `short_id`, `displayName`, `chatType`, `ref`; or `{"_meta":{"matched":0,"scanned":N,"source":"planea"\|"graph"}}` when nothing found | none (no-results trailer replaces records) |
+| `search --chats --json` | `id`, `short_id`, `displayName`, `chatType`, `ref`; or `{"_meta":{"matched":0,"scanned":N,"source":"planea"\|"graph"}}` when nothing found | `{"_meta":{"matched":M,"shown":N,"scanned":S,"source":"planea"}}` when more than `--limit` match; no-results trailer replaces records |
 | `activity --json` | `type`, `chatId`, `chat_short_id`, `from?`, `createdDateTime`, `preview?`, `chatRef`, `recordingName?`, `recordingUrl?`, `recordingDuration?` | always emits `_pagination` |
 | `calendar list --json` | `id`, `short_id`, `subject`, `start`, `end`, `isAllDay`, `isOnlineMeeting`, `isCancelled`, `organizer`, `joinUrl`, `responseStatus` | none |
 | `meetings list --json` | `id`, `short_id`, `subject`, `start`, `end`, `organizer`, `joinUrl` | none |
