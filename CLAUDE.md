@@ -108,17 +108,14 @@ Use fictional placeholders only:
 
 ## Releasing
 
-This repository is private. Binaries are published to the public `cgrossde/Releases` repository (tag `teamscli-v<version>`) and installed with `brew install cgrossde/tap/teamscli`.
-
-Releases are cut locally; there is no CI workflow.
+Releases are published on this repository (tag `v<version>`) and installed with `brew install cgrossde/tap/teamscli`. They are cut locally; there is no CI workflow.
 
 ```sh
 git tag v<version>
-goreleaser release --clean --skip=publish   # build, sign, notarize, package
-bash scripts/publish-release.sh             # upload archives, update the cask
 git push origin master v<version>
+GITHUB_TOKEN=$(gh auth token) goreleaser release --clean   # build, sign, notarize, release, update the cask
 ```
 
 - `scripts/local-sign.sh` is the goreleaser build hook that signs and notarizes each binary. It refuses to build an unsigned release; snapshot builds skip it.
 - Signing settings come from `~/.config/apple-release.env` on the release machine (shared with the other apps): the Developer ID identity and the App Store Connect API key for notarytool. Exported `LOCAL_SIGN_IDENTITY` / `NOTARY_*` variables override it.
-- goreleaser never publishes here (`release.disable: true`, changelog disabled): commit messages and source must not reach the public repo. Archives contain the binary only.
+- goreleaser creates the GitHub release with a changelog and pushes `Casks/teamscli.rb` to `cgrossde/homebrew-tap`; the token needs write access to both repositories.
