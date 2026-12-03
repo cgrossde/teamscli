@@ -365,7 +365,7 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 		}
 
 		start := time.Now()
-		entry, loginErr, planeAErr := graph.Login(c.Context(), profile, whileChromeOpen)
+		entry, loginErr, planeAErr := graph.Login(c.Context(), graph.OAuthConfigFromEnv(), profile, whileChromeOpen)
 		if loginErr != nil {
 			output.Print(c.OutOrStdout(), c.ErrOrStderr(), output.Result{
 				Stderr:   fmt.Sprintf("login failed for profile %q: %v", profile, loginErr),

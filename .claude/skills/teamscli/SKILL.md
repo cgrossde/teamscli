@@ -85,18 +85,27 @@ teamscli mail folders --recursive --json | jq '.depth,.displayName'  # walk tree
 
 ### Meeting transcripts
 ```sh
-# 1. Find meeting chat ref (from chats list or calendar show drill-down)
+# Preferred: event ref from meetings list / calendar show
+teamscli meetings transcript event:AAMkADI2YWYwYWYwLWFm...
+teamscli meetings transcripts event:AAMkADI2YWYwYWYwLWFm...   # list available transcripts
+teamscli meetings transcript transcript:<meeting-id>:<transcript-id> --json | jq .transcript
+
+# Bulk acquisition for a date range
+teamscli meetings acquire-transcripts --since 2026-11-01 --before 2026-11-07 --out ~/meeting-transcripts
+
+# Fallback when transcript scopes are not granted (chat ref)
 teamscli chats list --type meeting --since 7d
-
-# 2. Fetch transcript
 teamscli meetings transcript chat:46fe4bf4
-
-# 3. JSON for downstream processing
-teamscli meetings transcript chat:46fe4bf4 --json | jq .transcript
 
 # List recordings without fetching transcript
 teamscli meetings recordings chat:46fe4bf4
 ```
+
+`--source auto` (default) uses Graph when the token has
+`OnlineMeetings.Read` + `OnlineMeetingTranscript.Read.All`, otherwise the
+browser path for event/join-URL/chat refs. A stderr note reports the fallback.
+`transcript:` refs require Graph scopes; there is no browser equivalent.
+Use `--source graph` to force Graph or `--source browser` to force Chrome.
 
 ### Activity
 ```sh
@@ -142,7 +151,7 @@ Graph-only.
 
 **Meeting chat date filters fall back silently.** Graph rejects `$filter` on meeting-type chat IDs. `history` detects this and drains pages client-side; no `--cursor` is available after that drain. Use a narrow `--since` window on high-volume meeting chats.
 
-**Transcript command spawns Chrome.** `meetings transcript` opens headless Chrome to authenticate with SharePoint. First call ~30–50 s; subsequent calls use cache (~70 ms). It will time out if the meeting was not recorded — don't call it speculatively.
+**The browser transcript path spawns Chrome.** With `--source auto`, Graph is used when transcript scopes are present; otherwise `meetings transcript` opens headless Chrome to authenticate with SharePoint. First browser call ~30–50 s; subsequent calls use cache (~70 ms). It will time out if the meeting was not recorded — don't call it speculatively. `--source graph` never spawns Chrome.
 
 **`send` and `reply` are allowlist-gated.** The write-allow list in the binary is empty by default. Both commands fail immediately until a chat ID is added to `internal/graph/whitelist.go` and the binary is rebuilt.
 

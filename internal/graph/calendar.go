@@ -181,6 +181,11 @@ func EventStartTime(e CalendarEvent) time.Time {
 	return parseDateTimeTimeZone(e.Start)
 }
 
+// EventEndTime parses the end time of a calendar event into a time.Time.
+func EventEndTime(e CalendarEvent) time.Time {
+	return parseDateTimeTimeZone(e.End)
+}
+
 func parseDateTimeTimeZone(dt DateTimeTimeZone) time.Time {
 	loc := time.UTC
 	if dt.TimeZone != "" && dt.TimeZone != "UTC" {
