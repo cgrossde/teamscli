@@ -53,8 +53,8 @@ teamscli read thread:7f8e9a0b               # full email conversation
 
 ### Find people and conversations
 ```sh
-teamscli people "Carter"                        # directory lookup by last name
-teamscli search --users "Alice"                 # broader directory search
+teamscli people "Alice Smith"                # primary directory lookup
+teamscli search --users "Alice Smith"         # identical lookup/output
 teamscli search --chats "onboarding"         # find a chat by name (full Plane A scan)
 teamscli search --teams "platform"           # find a team by display name
 ```
@@ -62,7 +62,7 @@ teamscli search --teams "platform"           # find a team by display name
 ### Full-text search (Plane A required)
 ```sh
 teamscli search "sprint planning"
-teamscli search "from:alice@example.com budget"
+teamscli search "from:alice.smith@contoso.com budget"
 teamscli search "deploy" --surface channel   # channels only
 teamscli search "trip agent" --in chat:46fe4bf4   # scoped to one chat
 ```
@@ -74,7 +74,7 @@ teamscli mail list --unread
 teamscli mail sent --since 3d               # sent items
 teamscli mail show mail:a1b2c3d4            # one message as Markdown
 teamscli mail thread thread:7f8e9a0b        # full conversation, quote-stripped
-teamscli mail search "release approval" --from alice@example.com
+teamscli mail search "release approval" --from alice.smith@contoso.com
 teamscli mail move mail:a1b2c3d4 --to archive       # move to Archive (new ref returned)
 teamscli mail move mail:a1b2c3d4 --to deleted        # move to Deleted Items
 teamscli mail folders                                # list top-level folders with subfolder counts
@@ -129,7 +129,12 @@ teamscli id a3f2b1c8                         # resolve short ↔ native ID
 
 **Follow the `→` hints.** Every list command emits `→ teamscli read <ref>` or `→ teamscli history <ref>` lines. Use them directly — they are always the correct next command and carry the right short ID.
 
-**Plane A token required for several commands.** Full-text `search`, `activity`, `live`, `search --chats`, and channel `history` all need a valid Plane A token. If a command errors with `Plane A not available` or `token refresh failed`, run `teamscli auth reauth`.
+**Plane A renewal is normally automatic.** The daemon replaces the fixed
+24-hour Plane A session after 12 hours; commands also attempt headless renewal
+when a stored token is rejected. If `auth status` says `needs interactive
+login`, run `teamscli auth reauth`. Full-text `search`, `activity`, `live`,
+`search --chats`, and channel `history` require Plane A; user lookup degrades to
+Graph-only.
 
 **`search --chats` does a full conversation scan.** It walks every chat you're in (~1 s via Plane A, or falls back to 20 chats from Graph with a warning). Without Plane A the coverage is severely limited — run `auth reauth` first.
 

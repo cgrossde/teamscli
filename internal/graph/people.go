@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 
 	"github.com/cgrossde/teamscli/internal/idcache"
 )
@@ -18,7 +19,7 @@ type User struct {
 	Department        string `json:"department,omitempty"`
 }
 
-const userSelect = "id,displayName,userPrincipalName,mail,jobTitle"
+const userSelect = "id,displayName,userPrincipalName,mail,jobTitle,department"
 
 // GetMe returns the authenticated user's profile.
 //
@@ -66,55 +67,25 @@ func GetUser(ctx context.Context, c *Client, upnOrEmail string) (User, error) {
 	return u, nil
 }
 
-// SearchPeople finds users matching query.
-// Step 1: /me/people (no ConsistencyLevel required).
-// Step 2: /users?$filter=startsWith(displayName,'...') (no ConsistencyLevel required).
-// Results are merged and deduplicated by ID; up to 10 are returned.
-func SearchPeople(ctx context.Context, c *Client, query string) ([]User, error) {
-	merged := make(map[string]User)
+// SearchUsers searches directory users across display name, mail and UPN.
+// The advanced-query endpoint requires ConsistencyLevel: eventual.
+func SearchUsers(ctx context.Context, c *Client, query string, limit int) ([]User, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(query)
+	search := fmt.Sprintf(`"displayName:%s" OR "mail:%s" OR "userPrincipalName:%s"`,
+		escaped, escaped, escaped)
+	q := url.Values{}
+	q.Set("$search", search)
+	q.Set("$select", userSelect)
+	q.Set("$top", fmt.Sprintf("%d", limit))
 
-	// Step 1: /me/people
-	peoplePath := "/me/people?$search=" + url.QueryEscape(`"`+query+`"`) +
-		"&$select=" + userSelect + "&$top=10"
-	var peoplePage struct {
+	var page struct {
 		Value []User `json:"value"`
 	}
-	if err := c.Get(ctx, peoplePath, &peoplePage); err != nil {
-		// Non-fatal: log and continue to step 2.
-		_ = err
-	} else {
-		for _, u := range peoplePage.Value {
-			if u.ID != "" {
-				merged[u.ID] = u
-			}
-		}
+	if err := c.getWithConsistency(ctx, "/users?"+q.Encode(), &page); err != nil {
+		return nil, fmt.Errorf("search users: %w", err)
 	}
-
-	// Step 2: /users?$filter=startsWith(displayName,'query')
-	filterPath := "/users?$filter=startsWith(displayName,'" + url.QueryEscape(query) + "')" +
-		"&$select=" + userSelect + "&$top=10"
-	var usersPage struct {
-		Value []User `json:"value"`
-	}
-	if err := c.Get(ctx, filterPath, &usersPage); err != nil {
-		// Non-fatal if step 1 already returned results.
-		if len(merged) == 0 {
-			return nil, fmt.Errorf("search users: %w", err)
-		}
-	} else {
-		for _, u := range usersPage.Value {
-			if u.ID != "" {
-				merged[u.ID] = u
-			}
-		}
-	}
-
-	results := make([]User, 0, len(merged))
-	for _, u := range merged {
-		results = append(results, u)
-		if len(results) == 10 {
-			break
-		}
-	}
-	return results, nil
+	return page.Value, nil
 }

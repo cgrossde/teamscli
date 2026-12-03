@@ -4,7 +4,7 @@ Search for users, teams, channels, chats, or messages.
 
 **Without a mode flag**, positional keyword arguments are passed to the Substrate full-text search API, returning ranked results across all DMs, group chats, and channels. KQL operators are supported (see below).
 
-**With a mode flag** (`--users`, `--teams`, `--channels`, `--chats`), the search uses Graph directory lookups — keywords are the flag value, not positional arguments.
+**With a mode flag** (`--users`, `--teams`, `--channels`, `--chats`), keywords are the flag value, not positional arguments. User lookup merges Graph and Teams Plane A; the other directory modes use their documented source.
 
 Mode flags are mutually exclusive; specifying more than one is an error.
 
@@ -27,10 +27,10 @@ teamscli search --chats <query>
 | `--in <ref>` | string | Scope message search to a specific chat or channel. Post-filters results by `ConvID`; accepts `chat:<id>` or `team:<teamId>/channel:<channelId>`. |
 | `--since <date>` | string | Only return results on or after this date. Accepts the same formats as `history --since`. Applied client-side after the server response. |
 | `--before <date>` | string | Only return results on or before this date. |
-| `--limit N` | int | Page size (default 25, server max ~50). |
+| `--limit N` | int | Page size (default 25; `--users` defaults to 10 unless this flag is explicitly set). |
 | `--cursor N` | int | Pagination offset for the next page. Supply the `next_offset` value from a previous `--json` response. |
 | `--surface chat\|channel` | string | Restrict to chat or channel results only. |
-| `--users <query>` | string | Search directory users by name or email via `/me/people` + `/users` fallback. |
+| `--users <query>` | string | Same two-source directory lookup and output as `teamscli people`. |
 | `--teams <query>` | string | Match joined teams by display name (case-insensitive substring). |
 | `--channels <query>` | string | Match channels by display name across all joined teams. |
 | `--team <teamId>` | string | Restrict `--channels` search to a single team; accepts `team:<shortId>` or native GUID. |
@@ -47,15 +47,15 @@ KQL operators are passed verbatim to the Substrate server:
 
 | Operator | Example | Effect |
 |---|---|---|
-| `from:<email>` | `from:alice@example.com sprint` | Filter by sender email address |
+| `from:<email>` | `from:alice.smith@contoso.com sprint` | Filter by sender email address |
 | `sent:>=<date>` | `sprint sent:>=2026-01-01` | Messages on or after a date (ISO format) |
 | `sent:today` | `budget sent:today` | Messages from today |
 | `in:<name>` | `deploy in:general` | Scope to channel or chat name |
 | `hasattachment:true` | `report hasattachment:true` | Messages with file attachments |
 | `"Display Name"` | `"Alice Smith"` | @-mention search |
-| `NOT` | `sprint NOT from:bot@example.com` | Exclude results |
+| `NOT` | `sprint NOT from:bot@contoso.com` | Exclude results |
 
-The keyword string is passed verbatim (with `AND NOT (isClientSoftDeleted:TRUE)` appended internally to filter deleted messages). Combine multiple operators in one query: `from:alice@example.com sprint sent:>=2026-01-01`.
+The keyword string is passed verbatim (with `AND NOT (isClientSoftDeleted:TRUE)` appended internally to filter deleted messages). Combine multiple operators in one query: `from:alice.smith@contoso.com sprint sent:>=2026-01-01`.
 
 ## Modes
 
@@ -68,11 +68,11 @@ Requires a valid Plane A token. Run `teamscli auth reauth` if the command return
 Each result emits a `→ teamscli read <ref>` drill-down hint pointing directly at the matching message.
 
 ```
-[chat] Alice Smith (alice.smith@example.com)  2026-05-15 10:22
+[chat] Alice Smith (alice.smith@contoso.com)  2026-05-15 10:22
   Trip team also has sprint ceremony today.
   → teamscli read chat:979ab989:1777969806674
 
-[channel] Müller, Anna (anna.mueller@example.com)  2026-03-10 09:01
+[channel] Carol Chen (carol.chen@contoso.com)  2026-03-10 09:01
   Moved to Nov and Sprint Candidates
   → teamscli read channel:1bffa9b5:1741600201494
 
@@ -91,7 +91,14 @@ teamscli search "deploy" --in team:e10a8b3d/channel:5517cd71
 
 ### `--users` — directory user search
 
-Queries `/me/people` first (personalized relevance), then falls back to `/users?$filter=startsWith(displayName,'...')`. Results are deduplicated by ID and capped at 10.
+Runs Graph `/users?$search=` and Teams Plane A `searchV2` concurrently and
+always merges by AAD object ID. `searchV2` contributes Teams relevance, aliases,
+and organization-specific identifiers; Graph contributes robust display-name,
+mail, and UPN matching. Non-user Plane A rows are dropped. A Plane A failure
+prints one warning and continues with Graph.
+
+The default limit is 10. An explicit `--limit N` is respected. This is the same
+lookup and formatter as `teamscli people`.
 
 Plain text: one line per user — display name, UPN, and email. Each result emits:
 ```
@@ -138,10 +145,10 @@ Matching chats emit:
 **Directory modes (`--users`, `--teams`, `--channels`, `--chats`):** compact listing with drill-down hints. Example (`--users`):
 
 ```
-Alice Müller  alice.mueller@contoso.com  alice.mueller@contoso.com
+Alice Smith  alice.smith@contoso.com
     → teamscli read user:c94894b7
-Bob Kaufmann  bob.kaufmann@contoso.com  bob.kaufmann@contoso.com
-    → teamscli read user:bob.kaufmann@contoso.com
+Bob Jones  bob.jones@contoso.com  [Engineering Manager]
+    → teamscli read user:ec6c3175
 
 [exit:0 | 312ms]
 ```
@@ -158,7 +165,7 @@ One NDJSON object per result. No `[exit:N | Xms]` footer in JSON mode.
 {
   "ref":      "chat:979ab989:1777969806674",  // teamscli ref — pass to `teamscli read`
   "surface":  "chat",                          // "chat" | "channel"
-  "from":     "Smith, Alice (alice@example.com)",
+  "from":     "Alice Smith (alice.smith@contoso.com)",
   "summary":  "Trip team also has sprint ceremony today.",  // HTML-stripped snippet
   "dateTime": "2026-05-05T08:30:06Z"           // RFC 3339
 }
@@ -194,9 +201,10 @@ Pass `next_offset` as `--cursor` to retrieve the next page.
 {
   "id":                "3190489e-8850-4088-b039-297f1ca3be51",
   "short_id":          "user:c94894b7",
-  "displayName":       "Alice Müller",
-  "userPrincipalName": "alice.mueller@contoso.com",
-  "mail":              "alice.mueller@contoso.com"
+  "displayName":       "Alice Smith",
+  "userPrincipalName": "alice.smith@contoso.com",
+  "mail":              "alice.smith@contoso.com",
+  "jobTitle":          "Senior Engineer"
 }
 ```
 
@@ -228,7 +236,7 @@ Pass `next_offset` as `--cursor` to retrieve the next page.
 {
   "id":          "19:aaaabbbb-1111-2222-3333-444455556666_ccccdddd-5555-6666-7777-888899990000@unq.gbl.spaces",
   "short_id":    "chat:ec6c3175",
-  "displayName": "Alice Müller, Bob Kaufmann",
+  "displayName": "Alice Smith, Bob Jones",
   "chatType":    "oneOnOne",
   "ref":         "chat:ec6c3175"
 }
@@ -241,7 +249,7 @@ Pass `next_offset` as `--cursor` to retrieve the next page.
 teamscli search "sprint planning"
 
 # KQL: filter by sender
-teamscli search "from:alice@example.com budget"
+teamscli search "from:alice.smith@contoso.com budget"
 
 # KQL: recent messages only
 teamscli search "deploy" --since 30d
@@ -269,11 +277,13 @@ teamscli search --users alice --json | jq .userPrincipalName
 ## Implementation
 
 - `cmd/search.go` — `NewSearchCmd`, `searchMessages`, `searchUsers`, `searchTeams`, `searchChannels`
+- `cmd/userlookup.go` — concurrent Graph + Plane A user lookup and merge
 - `cmd/search_chats.go` — `searchChats`, `searchChatsPlaneA`, `searchChatsGraph`, `convDisplayName`, `convHaystack`
 - `internal/planea/search.go` — `Search`, `SearchResult`, `SearchOpts`, `SearchResults`; Substrate HTTP call, UUID generation, HTML stripping, ref construction
 - `internal/planea/client.go` — `isSubstrate` classifier; Substrate routing in `doRaw` (scope `ScopeSubstrate`, base `https://substrate.office.com`, Origin `https://teams.microsoft.com`)
 - `internal/planea/tokens.go` — `ScopeSubstrate = "https://substrate.office.com/.default openid profile offline_access"`
-- `internal/graph/people.go` — `SearchPeople` (two-step lookup)
+- `internal/graph/people.go` — `SearchUsers` (`$search` with consistency header)
+- `internal/planea/profile.go` — `SearchUsers` (`searchV2`)
 - `internal/graph/teams.go` — `ListTeams`, `ListChannels`
 - `internal/graph/chats.go` — `ListChats`
 

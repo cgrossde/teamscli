@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 
 	"github.com/cgrossde/teamscli/internal/graph"
@@ -15,11 +14,14 @@ import (
 )
 
 func personText(w io.Writer, u graph.User, origID bool) {
-	if u.JobTitle != "" {
-		fmt.Fprintf(w, "%s  %s  [%s]\n", u.DisplayName, u.UserPrincipalName, u.JobTitle)
-	} else {
-		fmt.Fprintf(w, "%s  %s\n", u.DisplayName, u.UserPrincipalName)
+	fmt.Fprintf(w, "%s  %s", u.DisplayName, u.UserPrincipalName)
+	if u.Mail != "" && u.Mail != u.UserPrincipalName {
+		fmt.Fprintf(w, "  %s", u.Mail)
 	}
+	if u.JobTitle != "" {
+		fmt.Fprintf(w, "  [%s]", u.JobTitle)
+	}
+	fmt.Fprintln(w)
 	if origID {
 		fmt.Fprintf(w, "    → teamscli read user:%s\n\n", u.UserPrincipalName)
 	} else {
@@ -38,33 +40,48 @@ func personJSON(w io.Writer, u graph.User) error {
 	})
 }
 
+func renderUsers(w io.Writer, users []graph.User, asJSON, origID bool, cache *idcache.Cache) error {
+	for _, u := range users {
+		if cache != nil {
+			cache.UpsertSilent(idcache.Entry{
+				ShortID:  idcache.ShortID(u.ID),
+				Kind:     idcache.KindUser,
+				NativeID: u.ID,
+				Display:  u.DisplayName,
+				UPN:      u.UserPrincipalName,
+				LastSeen: time.Now(),
+			})
+		}
+		if asJSON {
+			if err := personJSON(w, u); err != nil {
+				return err
+			}
+		} else {
+			personText(w, u, origID)
+		}
+	}
+	return nil
+}
+
 // NewPeopleCmd returns the "people" command.
 func NewPeopleCmd() *cobra.Command {
 	var profile string
 	var asJSON bool
 	var origID bool
+	var limit int
 
 	cmd := &cobra.Command{
 		Use:   "people <query>",
-		Short: "Search for people by name or email (use \"Last, First\" for best results)",
+		Short: "Search for people by name, email, alias, or identifier",
 		Long: `Search for people in the directory by email address, UPN, or display name.
 
-The Graph /me/people and /users endpoints match against display-name tokens.
-Most Exchange tenants store names as "Surname, Givenname", so queries in that form
-reliably match. Queries in "First Last" order are automatically retried as
-"Last, First" when the initial search returns no results.
-
-Preferred query forms (fastest, most reliable):
-  • Last name only:          teamscli people Smith
-  • Last, First:             teamscli people "Smith, Jane"
-  • Email / UPN:             teamscli people jane.smith@example.com
-
-For broader search across all directory fields, use:
-  teamscli search --users <query>`,
+Graph directory search and Teams searchV2 run concurrently and are merged.
+This handles both "First Last" and "Last, First", email/UPN, partial names,
+aliases, and organization-specific identifiers. search --users uses the same lookup.`,
 		Example: `  teamscli people smith
-  teamscli people "Smith, Jane"        # Last, First → most reliable
-  teamscli people jane.smith@example.com
-  teamscli people "Jane Smith"         # auto-retried as "Smith, Jane"`,
+  teamscli people "Smith, Alice"
+  teamscli people alice.smith@contoso.com
+  teamscli people "Alice Smith" --limit 5`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 0 {
 				return fmt.Errorf("usage: teamscli people <query>")
@@ -86,68 +103,23 @@ For broader search across all directory fields, use:
 
 			cache := cacheFor(profile)
 
-			users, err := graph.SearchPeople(context.Background(), c, query)
+			users, err := lookupUsers(context.Background(), c, profile, query, limit)
 			if err != nil {
 				return err
 			}
 
 			if len(users) == 0 {
-				// "First Last" → retry as "Last, First" (Exchange display-name convention).
-				if retried := commaRetry(query); retried != "" {
-					users, err = graph.SearchPeople(context.Background(), c, retried)
-					if err != nil {
-						return err
-					}
-					if len(users) == 0 {
-						fmt.Fprintf(cmd.OutOrStdout(), "no users found for %q\n", query)
-						return nil
-					}
-				} else {
-					fmt.Fprintf(cmd.OutOrStdout(), "no users found for %q\n", query)
-					return nil
-				}
+				fmt.Fprintf(cmd.OutOrStdout(), "no users found for %q\n", query)
+				return nil
 			}
 
-			w := cmd.OutOrStdout()
-			for _, u := range users {
-				if cache != nil {
-					cache.UpsertSilent(idcache.Entry{
-						ShortID:  idcache.ShortID(u.ID),
-						Kind:     idcache.KindUser,
-						NativeID: u.ID,
-						Display:  u.DisplayName,
-						UPN:      u.UserPrincipalName,
-						LastSeen: time.Now(),
-					})
-				}
-				if asJSON {
-					if err := personJSON(w, u); err != nil {
-						return err
-					}
-				} else {
-					personText(w, u, origID)
-				}
-			}
-			return nil
+			return renderUsers(cmd.OutOrStdout(), users, asJSON, origID, cache)
 		},
 	}
 
 	cmd.Flags().StringVar(&profile, "profile", "", "credential profile to use")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "emit NDJSON output")
 	cmd.Flags().BoolVar(&origID, "orig-id", false, "use native IDs instead of short IDs in output hints")
+	cmd.Flags().IntVar(&limit, "limit", 10, "maximum number of users to return")
 	return cmd
-}
-
-// commaRetry converts "First Last" → "Last, First" for a retry when the
-// initial query returns no results. Returns "" when the query already
-// contains a comma or is not exactly two whitespace-separated words.
-func commaRetry(query string) string {
-	if strings.ContainsRune(query, ',') {
-		return ""
-	}
-	parts := strings.Fields(query)
-	if len(parts) != 2 {
-		return ""
-	}
-	return parts[1] + ", " + parts[0]
 }

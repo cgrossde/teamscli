@@ -5,52 +5,50 @@ Look up Microsoft 365 users by name, email, or UPN.
 ## Usage
 
 ```
-teamscli people <query>
+teamscli people <query> [--limit N]
 ```
 
-`<query>` is a single positional argument — a display name, email address, or UPN. **Use `"Last, First"` form for the most reliable results.** Queries in `"First Last"` order are automatically retried as `"Last, First"` when the initial search returns no results.
+`<query>` is one display name, partial name, email/UPN, alias, or
+organization-specific identifier. Both `"First Last"` and `"Last, First"` are
+supported; no client-side name rewriting is performed.
 
 ## Flags
 
 | Flag | Type | Description |
 |---|---|---|
+| `--limit N` | int | Maximum users to return (default 10) |
 | `--json` | bool | Emit NDJSON output (one object per line) |
 | `--orig-id` | bool | Use native Graph IDs in drill-down hints instead of short IDs (no effect on JSON) |
 | `--profile <name>` | string | Credential profile to use (default: the configured default profile) |
 
 ## Lookup strategy
 
-`people` uses a two-step lookup that avoids requiring `Directory.Read.All` or a `ConsistencyLevel: eventual` header:
+`people` runs two independent directory searches concurrently and always merges them:
 
-1. **`/me/people`** — returns contacts and colleagues ranked by relevance to the signed-in user (interaction history, org proximity). Results include people outside the directory (guests, external contacts).
-2. **`/users?$filter=startsWith(displayName,'<query>')`** — a standard filter query against the tenant directory.
+1. **Teams Plane A `searchV2`** — ranked by Teams interaction relevance; also
+   handles aliases and organization-specific identifiers. Non-user rows such as
+   groups and bots are removed.
+2. **Graph `/users?$search=`** — searches `displayName`, `mail`, and
+   `userPrincipalName` with `ConsistencyLevel: eventual` and the existing
+   `User.ReadBasic.All` scope.
 
-Results from both steps are merged and deduplicated by AAD object ID. At most 10 results are returned. Step 1 failure is non-fatal; if step 1 returns no results, step 2 must succeed.
+Results are deduplicated by AAD object ID. Hits present in both sources keep
+Plane A order and gain Graph fields such as `jobTitle`. Graph-only hits precede
+Plane-A-only hits so a precise Graph match is not hidden by noisy Plane A
+results. Plane A failure is visible on stderr and degrades to Graph-only.
 
-## Matching behaviour
+## Query forms
 
-The Graph endpoints match against display-name tokens. Most Exchange tenants store
-names as `Surname, Givenname` (e.g. `"Smith, Jane"`), so queries in that form reliably
-match against both the `/me/people` and `$filter=startsWith` steps.
-
-Queries in `"First Last"` order are automatically retried as `"Last, First"` when the
-initial search returns no results — so `teamscli people "Jane Smith"` falls back to
-`teamscli people "Smith, Jane"` transparently.
-
-Preferred query forms:
 | Form | Example | Notes |
 |---|---|---|
 | Last name only | `teamscli people smith` | Matches all Smiths |
-| `"Last, First"` | `teamscli people "Smith, Jane"` | Most reliable for a specific person |
-| Email / UPN | `teamscli people jane.smith@example.com` | Exact match |
-| `"First Last"` | `teamscli people "Jane Smith"` | Auto-retried as `"Smith, Jane"` |
+| `"Last, First"` | `teamscli people "Smith, Alice"` | Graph handles stored directory order |
+| Email / UPN | `teamscli people alice.smith@contoso.com` | Precise Graph and Plane A match |
+| `"First Last"` | `teamscli people "Alice Smith"` | Supported directly by both sources |
+| Partial tokens | `teamscli people "al smi"` | Plane A relevance ranking is useful |
 
-For broader search across all display-name fields, use:
-```sh
-teamscli search --users "Jane Smith"
-```
-This queries `/users?$search=` with `ConsistencyLevel: eventual` and supports
-partial matching across `displayName`, `mail`, and `userPrincipalName`.
+`teamscli search --users <query>` invokes this exact lookup and formatter. Its
+user default is also 10; explicitly supplied `search --limit` overrides it.
 
 ## Output format
 
@@ -59,10 +57,10 @@ partial matching across `displayName`, `mail`, and `userPrincipalName`.
 One block per user. Job title is shown in brackets when present. Each result includes a drill-down hint:
 
 ```
-Alice Müller  alice.mueller@contoso.com  [Senior Engineer]
+Alice Smith  alice.smith@contoso.com  [Senior Engineer]
     → teamscli read user:c94894b7
-Bob Kaufmann  bob.kaufmann@contoso.com
-    → teamscli read user:bob.kaufmann@contoso.com
+Bob Jones  bob.jones@contoso.com
+    → teamscli read user:ec6c3175
 
 [exit:0 | 280ms]
 ```
@@ -105,14 +103,14 @@ Note: `department` is present in the struct but not emitted by the `people` comm
 # Last name — reliable, matches all people with that surname
 teamscli people smith
 
-# "Last, First" — most reliable for a specific person
-teamscli people "Smith, Jane"
+# Stored display-name order
+teamscli people "Smith, Alice"
 
 # Email address
-teamscli people jane.smith@example.com
+teamscli people alice.smith@contoso.com
 
-# "First Last" — automatically retried as "Smith, Jane" on no results
-teamscli people "Jane Smith"
+# Given-name-first order
+teamscli people "Alice Smith"
 
 # JSON output for scripting
 teamscli people "smith" --json | jq .userPrincipalName
@@ -120,13 +118,15 @@ teamscli people "smith" --json | jq .userPrincipalName
 # Pipe into read for full profile
 teamscli people smith --json | jq -r '.short_id' | xargs teamscli read
 
-# Broader search when people returns no results
-teamscli search --users "Jane Smith"
+# Equivalent search command
+teamscli search --users "Alice Smith"
 ```
 
 ## Implementation
 
-- `cmd/people.go` — `NewPeopleCmd`, `personText`, `personJSON`
-- `internal/graph/people.go` — `SearchPeople` (two-step merge), `GetUser` (single lookup by UPN/email)
+- `cmd/people.go` — shared text/NDJSON formatter
+- `cmd/userlookup.go` — concurrent two-source lookup and merge
+- `internal/graph/people.go` — `SearchUsers` and `GetUser`
+- `internal/planea/profile.go` — `SearchUsers` (`searchV2`)
 
-Graph scopes used: `People.Read` (step 1), `User.Read.All` or `Directory.Read.All` is not required (step 2 uses `$filter=startsWith` which works with `User.ReadBasic.All`).
+No new Graph scope is required; Graph search uses `User.ReadBasic.All`.

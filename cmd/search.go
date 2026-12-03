@@ -15,43 +15,14 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// searchUsers prints people matching q.
-func searchUsers(ctx context.Context, w io.Writer, c *graph.Client, q string, asJSON bool, cache *idcache.Cache, origID bool) error {
-	users, err := graph.SearchPeople(ctx, c, q)
+// searchUsers prints people matching q using the same lookup and formatter as
+// the primary `people` command.
+func searchUsers(ctx context.Context, w io.Writer, c *graph.Client, profile, q string, limit int, asJSON bool, cache *idcache.Cache, origID bool) error {
+	users, err := lookupUsers(ctx, c, profile, q, limit)
 	if err != nil {
 		return fmt.Errorf("search people: %w", err)
 	}
-	for _, u := range users {
-		if cache != nil {
-			cache.UpsertSilent(idcache.Entry{
-				ShortID:  idcache.ShortID(u.ID),
-				Kind:     idcache.KindUser,
-				NativeID: u.ID,
-				Display:  u.DisplayName,
-				UPN:      u.UserPrincipalName,
-				LastSeen: time.Now(),
-			})
-		}
-		if asJSON {
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"id":                u.ID,
-				"short_id":          idcache.KindedShortID(idcache.KindUser, u.ID),
-				"displayName":       u.DisplayName,
-				"userPrincipalName": u.UserPrincipalName,
-				"mail":              u.Mail,
-			}); err != nil {
-				return err
-			}
-		} else {
-			fmt.Fprintf(w, "%s  %s  %s\n", u.DisplayName, u.UserPrincipalName, u.Mail)
-			if origID {
-				fmt.Fprintf(w, "  → teamscli read user:%s\n", u.UserPrincipalName)
-			} else {
-				fmt.Fprintf(w, "  → teamscli read user:%s\n", idcache.ShortID(u.ID))
-			}
-		}
-	}
-	return nil
+	return renderUsers(w, users, asJSON, origID, cache)
 }
 
 // searchTeams prints teams whose name contains q (case-insensitive).
@@ -362,7 +333,7 @@ Without a mode flag, keywords are passed to Substrate full-text search across
 all DMs, group chats, and channels you have access to. KQL operators are
 passed verbatim to the server:
 
-  from:alice@example.com    filter by sender
+  from:alice.smith@contoso.com    filter by sender
   sent:>=2026-01-01         filter by date
   in:channel-name           scope to a channel
   hasattachment:true        messages with attachments
@@ -371,14 +342,15 @@ passed verbatim to the server:
 Use --in to scope results to a single known chat or channel (post-filter).
 Use --surface to restrict to chat or channel results only.
 
-Mode flags (--users, --teams, --channels, --chats) use Graph directory search
-and do not consume keywords from positional arguments.`,
+Mode flags (--users, --teams, --channels, --chats) do not consume keywords from
+positional arguments. User lookup merges Graph and Teams Plane A; other modes
+use their documented source.`,
 		Example: `  teamscli search "sprint planning"
   teamscli search "from:bob budget" --since 30d
   teamscli search "deploy" --in chat:ec6c3175
   teamscli search "deploy" --surface channel
   teamscli search "deploy" --json --cursor 25
-  teamscli search --users alice@example.com
+  teamscli search --users alice.smith@contoso.com
   teamscli search --chats "trip team"`,
 		RunE: func(c *cobra.Command, args []string) error {
 			// Count active mode flags; they are mutually exclusive.
@@ -414,7 +386,7 @@ and do not consume keywords from positional arguments.`,
 				}
 			}
 
-			// Directory-search modes use Graph only.
+			// Directory-search modes use Graph; user lookup also merges Plane A.
 			if modeCount > 0 {
 				client, err := graph.NewClient(profile)
 				if err != nil {
@@ -425,7 +397,11 @@ and do not consume keywords from positional arguments.`,
 				w := c.OutOrStdout()
 				switch {
 				case qUsers != "":
-					return searchUsers(ctx, w, client, qUsers, asJSON, cache, origID)
+					userLimit := limit
+					if !c.Flags().Changed("limit") {
+						userLimit = 10
+					}
+					return searchUsers(ctx, w, client, profile, qUsers, userLimit, asJSON, cache, origID)
 				case qTeams != "":
 					return searchTeams(ctx, w, client, qTeams, asJSON, cache, origID)
 				case qChans != "":
@@ -489,7 +465,7 @@ and do not consume keywords from positional arguments.`,
 	cmd.Flags().StringVar(&inRef, "in", "", "scope message search to a specific chat or channel ref (e.g. chat:<id>)")
 	cmd.Flags().StringVar(&sinceStr, "since", "", "only show results on or after this date (YYYY-MM-DD, Nd, today, etc.)")
 	cmd.Flags().StringVar(&beforeStr, "before", "", "only show results on or before this date")
-	cmd.Flags().IntVar(&limit, "limit", 25, "maximum number of results per page (default 25, server max ~50)")
+	cmd.Flags().IntVar(&limit, "limit", 25, "maximum results (default 25; user lookup defaults to 10 unless explicitly set)")
 	cmd.Flags().IntVar(&cursor, "cursor", 0, "pagination offset for next page (from a previous --json response)")
 	cmd.Flags().StringVar(&surface, "surface", "", "restrict to 'chat' or 'channel' results")
 

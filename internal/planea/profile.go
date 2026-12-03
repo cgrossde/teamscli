@@ -28,20 +28,52 @@ type ShortProfile struct {
 	ObjectID          string `json:"objectId"`
 }
 
+// UserSearchHit is one row from /api/mt/{region}/beta/users/searchV2.
+type UserSearchHit struct {
+	ObjectID          string `json:"objectId"`
+	ObjectType        string `json:"objectType"`
+	DisplayName       string `json:"displayName"`
+	UserPrincipalName string `json:"userPrincipalName"`
+	Email             string `json:"email"`
+	Mail              string `json:"mail"`
+	Department        string `json:"department,omitempty"`
+}
+
+type userSearchResponse struct {
+	Value []UserSearchHit `json:"value"`
+}
+
+// SearchUsers searches the Teams directory and keeps directory users only.
+// searchV2 also returns groups, bots and other object types.
+func SearchUsers(ctx context.Context, c *Client, region, query string) ([]UserSearchHit, error) {
+	path := fmt.Sprintf("/api/mt/%s/beta/users/searchV2", url.PathEscape(region))
+	var resp userSearchResponse
+	if err := c.Post(ctx, path, query, &resp); err != nil {
+		return nil, fmt.Errorf("searchV2: %w", err)
+	}
+	users := resp.Value[:0]
+	for _, hit := range resp.Value {
+		if hit.ObjectType == "User" {
+			users = append(users, hit)
+		}
+	}
+	return users, nil
+}
+
 // OrgChartEntry is one entry from /api/mt/{region}/beta/users/{mri}/orgChart.
 // ManagerLevel == 0 marks a direct report; 1 the user's direct manager;
 // 2..N the skip-level managers up the chain.
 type OrgChartEntry struct {
-	DisplayName       string `json:"displayName"`
-	UserPrincipalName string `json:"userPrincipalName"`
-	Email             string `json:"email"`
-	JobTitle          string `json:"jobTitle,omitempty"`
-	Department        string `json:"department,omitempty"`
-	UserLocation      string `json:"userLocation,omitempty"`
-	CompanyName       string `json:"companyName,omitempty"`
-	MRI               string `json:"mri"`
-	ObjectID          string `json:"objectId"`
-	ManagerLevel      int    `json:"managerLevel,omitempty"`
+	DisplayName        string `json:"displayName"`
+	UserPrincipalName  string `json:"userPrincipalName"`
+	Email              string `json:"email"`
+	JobTitle           string `json:"jobTitle,omitempty"`
+	Department         string `json:"department,omitempty"`
+	UserLocation       string `json:"userLocation,omitempty"`
+	CompanyName        string `json:"companyName,omitempty"`
+	MRI                string `json:"mri"`
+	ObjectID           string `json:"objectId"`
+	ManagerLevel       int    `json:"managerLevel,omitempty"`
 	UserClassification string `json:"userClassification,omitempty"`
 }
 
@@ -143,12 +175,13 @@ func ForceAvailability(ctx context.Context, c *Client, availability, activity st
 	}
 	return nil
 }
+
 // PresenceResult is the response from GET /v1/me/presence.
 type PresenceResult struct {
-	Availability string `json:"availability"`
-	Activity     string `json:"activity"`
-	DeviceType   string `json:"deviceType,omitempty"`
-	LastActive   string `json:"lastActiveTime,omitempty"`
+	Availability       string `json:"availability"`
+	Activity           string `json:"activity"`
+	DeviceType         string `json:"deviceType,omitempty"`
+	LastActive         string `json:"lastActiveTime,omitempty"`
 	ForcedAvailability *struct {
 		Availability string `json:"availability"`
 		Activity     string `json:"activity"`

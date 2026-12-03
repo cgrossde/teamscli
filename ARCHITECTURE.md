@@ -163,7 +163,7 @@ internal/keychain/      ← macOS Keychain: save/load/delete/list credentials
 | **Transcript** | Transcript id | WebVTT speech-to-text of a past meeting | Available a few minutes after meeting ends; requires `OnlineMeetingTranscript.Read.All` |
 | **MeetingRecording** | Recording id | mp4 link (SharePoint) | Read URL only in v1 |
 | **Presence** | Inline on User | `availability` (Available/Busy/Away/DoNotDisturb) + `activity` | Read-only via Graph; setting presence requires Trouter |
-| **Person** | Email / MRI | A directory user referenced but not necessarily managed | Lookup by email via `/users/{upn}`; by display name via `/me/people` |
+| **Person** | Email / MRI | A directory user referenced but not necessarily managed | Lookup by email via `/users/{upn}`; search merges Graph `/users?$search=` and Plane A `searchV2` |
 | **MailMessage** | Exchange item ID (opaque base64 string) | One Outlook email message | Fetched via `/me/messages/{id}`; body converted to Markdown; attachments via `/me/messages/{id}/attachments` |
 | **MailThread** | conversationId (opaque base64 string) | A full email conversation (all messages sharing a `conversationId`) | Fetched via `/me/messages?$filter=conversationId eq '...'`; sorted oldest → newest client-side |
 
@@ -300,6 +300,7 @@ teamscli/
 ├── internal/
 │   ├── graph/
 │   │   ├── auth.go                 # PKCE flow, token exchange, silent refresh
+│   │   ├── token.go                # shared typed AAD token response/error decoder
 │   │   ├── client.go               # *http.Client wrapper, Bearer injection, @odata.nextLink paging, idcache wiring
 │   │   ├── refs.go                 # parse <ref> forms + Teams/Outlook/SharePoint deeplinks
 │   │   ├── chats.go                # /me/chats, /me/chats/{id}/messages
@@ -308,7 +309,7 @@ teamscli/
 │   │   ├── calendar.go             # /me/calendarView, /me/events
 │   │   ├── meetings.go             # /me/onlineMeetings, transcripts (VTT parser), recordings
 │   │   ├── transcript.go           # FindMeetingRecordingURL, FindAllMeetingRecordings, ErrNoRecording
-│   │   ├── people.go               # /me/people, /users/{upn}, /users?$search=; GetMe with idcache
+│   │   ├── people.go               # /users/{upn}, /users?$search=; GetMe with idcache
 │   │   ├── activity.go             # mentions/messages/recording aggregation from recent chats
 │   │   ├── drain.go                # client-side page drain fallback for meeting chats that reject $filter
 │   │   ├── html.go                 # HTML → plaintext / ANSI for Teams chat bodies
@@ -465,7 +466,7 @@ Full field documentation is in each command's doc file under `docs/`. Quick refe
 | `read user: --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle`; Plane A additions when available: `department?`, `officeLocation?`, `companyName?`, `givenName?`, `surname?`, `mri?`, `manager_chain?[]`, `direct_reports?[]` — see `docs/read.md` | none |
 | `read <message-ref> --json` | `id`, `type`, `from`, `createdDateTime`, `body`, `attachments?`, `reactions?`, `replyToId?`, `blobs?[]` | none (NDJSON: root first, then replies) |
 | `read blob: --json` | `id` (`blob:<8hex>`), `source`, `url`, `name`, `path`, `bytes` | none |
-| `search --users --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail` | none |
+| `search --users --json` | `id`, `short_id`, `displayName`, `userPrincipalName`, `mail`, `jobTitle` | none |
 | `search --teams --json` | `id`, `short_id`, `displayName` | none |
 | `search --channels --json` | `channelId`, `short_id`, `displayName`, `teamId`, `ref` | none |
 | `search --chats --json` | `id`, `short_id`, `displayName`, `chatType`, `ref`; or `{"_meta":{"matched":0,"scanned":N,"source":"planea"\|"graph"}}` when nothing found | none (no-results trailer replaces records) |
