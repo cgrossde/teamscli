@@ -21,6 +21,7 @@ The ref determines what is fetched and how it is rendered. Supported ref kinds:
 | `team:<teamId>/channel:<channelId>:<messageId>` | One channel post + replies (also accepted; native IDs) |
 | `team:<teamId>/channel:<channelId>:<messageId>:<replyId>` | Parent post + specific reply (also accepted; native IDs) |
 | `event:<eventId>` | Calendar event: subject, time, organizer, attendees, join URL, body |
+| `transcript:<meetingId>:<transcriptId>` | One meeting transcript (Graph; speaker-labelled plain text, or a JSON record with `--json`) |
 | `user:<upn-or-email>` | Directory user — display name, UPN, mail, title, department, office, company, manager chain, direct reports |
 | `mail:<id>` | One Outlook email message: headers, body (Markdown), attachment list |
 | `thread:<id>` | Full email conversation thread (all messages, oldest → newest) |
@@ -28,7 +29,10 @@ The ref determines what is fetched and how it is rendered. Supported ref kinds:
 | `https://outlook.office.com/mail/inbox/id/...` | Outlook Web deeplink — auto-parsed to `mail:<id>` |
 | `blob:<8hex>` | Download a cached inline image or SharePoint attachment (see § Blobs) |
 | `https://*.sharepoint.com/...` | Download a SharePoint or OneDrive file via the browser session (see § SharePoint files) |
-`meeting:` and `transcript:` refs are parsed by the grammar but are **not** handled by `read` — pass a `calendar` or `meetings` command instead.
+`meeting:` refs are parsed by the grammar but are **not** handled by `read` —
+pass a `calendar` or `meetings` command instead. `transcript:` refs are handled
+when the Graph transcript scopes are available; without them, use
+`teamscli meetings transcript <event:…>` for the automatic browser fallback.
 
 ## Flags
 
@@ -39,7 +43,7 @@ The ref determines what is fetched and how it is rendered. Supported ref kinds:
 | `--orig-id` | false | Use native Graph IDs in drill-down hints instead of short IDs (no effect on `--json` output, which always includes both) |
 | `--profile` | default profile | Credential profile to use |
 | `--show-body` | false | Include the event body/description (for `event:` refs only) |
-| `--out <path>` | *(current directory)* | Destination for blob and SharePoint file downloads. Accepts a file path (written verbatim) or a directory (writes `<dir>/<original-name>`). Refuses to overwrite an existing file. |
+| `--out <path>` | *(current directory)* | Destination for blob, SharePoint, and transcript downloads. Accepts a file path (written verbatim) or a directory (writes `<dir>/<original-name>`). Refuses to overwrite an existing file. |
 `--profile` is optional on every command. When omitted the default profile set by `teamscli auth default` is used.
 
 ## Output format

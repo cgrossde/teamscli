@@ -24,6 +24,11 @@ The intended caller is an LLM agent. Every design decision must serve that calle
 - **Recording/call system messages arrive as `messageType=unknownFutureValue`** (not `systemEventMessage`). Inspect `eventDetail[@odata.type]` to discriminate event types.
 - **Chat IDs contain colons** (e.g. `19:meeting_...@thread.v2`). The ref parser disambiguates by checking whether the suffix after the last `:` is all-decimal (message IDs) or not (part of the chat ID).
 - **Plane A `orgChart`**: entries with `managerLevel >= 1` form the manager chain; `managerLevel == 0` are `direct_reports`. The subject's own entry (level 0) is excluded. Both arrays are omitted gracefully when Plane A is unavailable.
+- **Transcript scopes are opt-in.** `OnlineMeetings.Read` and `OnlineMeetingTranscript.Read.All` are not in the compiled-in defaults. Users add them to `TEAMSCLI_SCOPES`; without them, `meetings transcript` falls back to the browser path for event/join-URL/chat refs. `transcript:` refs have no browser equivalent.
+- **JoinWebUrl filter needs double encoding.** Decode the calendar join URL, percent-encode it, build `JoinWebUrl eq '…'`, then percent-encode the whole expression again leaving `=` and `'` safe. See `JoinWebURLFilter` in `internal/graph/transcripts.go`.
+- **Online meeting IDs are opaque base64** (often start with `MS…`), not calendar event IDs (`AAMk…`). Do not assume they are interchangeable.
+- **Recurring meetings share one online meeting.** Filter listed transcripts by `createdDateTime` UTC date to pick the occurrence.
+- **Transcript tenant errors**: `403` + `GraphAccessToTranscriptsDisabled` means an admin disabled Graph transcript access; `403` + `SpeakerAttributionNotAllowed` means retry with the unattributed `Accept` header.
 
 ---
 

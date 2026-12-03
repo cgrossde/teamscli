@@ -219,7 +219,9 @@ func AuthRefresh(profile string) (string, error) {
 			}
 			return err
 		}
-		if updated, err = graph.Refresh(entry); err != nil {
+		// Refresh uses the profile's stored configuration; environment
+		// variables only affect login.
+		if updated, err = graph.Refresh(graph.OAuthConfigFromEntry(entry), entry); err != nil {
 			return err
 		}
 		if err := keychain.Save(updated); err != nil {
@@ -302,6 +304,12 @@ func formatEntry(e keychain.Entry, needsInteractive bool, now time.Time) string 
 		expiryHint,
 		e.SavedAt.Format("2006-01-02 15:04"),
 	)
+	if e.ClientID != "" {
+		fmt.Fprintf(&sb, "\nclient:  %s", e.ClientID)
+	}
+	if e.TenantID != "" {
+		fmt.Fprintf(&sb, "\ntenant:  %s", e.TenantID)
+	}
 
 	switch {
 	case needsInteractive:

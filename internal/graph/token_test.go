@@ -11,16 +11,16 @@ import (
 	"github.com/cgrossde/teamscli/internal/keychain"
 )
 
-func serveToken(t *testing.T, status int, body string) {
+// serveToken starts a fake token endpoint and returns an OAuthConfig whose
+// TokenURL points at it.
+func serveToken(t *testing.T, status int, body string) OAuthConfig {
 	t.Helper()
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		w.Write([]byte(body))
 	}))
 	t.Cleanup(ts.Close)
-	orig := tokenURL
-	tokenURL = ts.URL
-	t.Cleanup(func() { tokenURL = orig })
+	return OAuthConfig{ClientID: defaultClientID, Scopes: defaultScopes, TokenURL: ts.URL}
 }
 
 func decode(t *testing.T, status int, body string) (TokenResponse, error) {
@@ -67,7 +67,7 @@ func TestDecodeTokenResponse_Success(t *testing.T) {
 }
 
 func TestRefresh_PreservesNonGraphFields(t *testing.T) {
-	serveToken(t, 200, `{"access_token":"new-at","refresh_token":"new-rt","expires_in":3600}`)
+	cfg := serveToken(t, 200, `{"access_token":"new-at","refresh_token":"new-rt","expires_in":3600}`)
 	acquired := time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC)
 	in := keychain.Entry{
 		Profile:            "work",
@@ -79,7 +79,7 @@ func TestRefresh_PreservesNonGraphFields(t *testing.T) {
 		PlaneAAcquiredAt:   acquired,
 	}
 
-	out, err := Refresh(in)
+	out, err := Refresh(cfg, in)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,8 +95,8 @@ func TestRefresh_PreservesNonGraphFields(t *testing.T) {
 }
 
 func TestRefresh_EmptyRefreshTokenKeepsOld(t *testing.T) {
-	serveToken(t, 200, `{"access_token":"new-at","expires_in":3600}`)
-	out, err := Refresh(keychain.Entry{Profile: "work", RefreshToken: "old-rt"})
+	cfg := serveToken(t, 200, `{"access_token":"new-at","expires_in":3600}`)
+	out, err := Refresh(cfg, keychain.Entry{Profile: "work", RefreshToken: "old-rt"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,15 +107,15 @@ func TestRefresh_EmptyRefreshTokenKeepsOld(t *testing.T) {
 
 func TestRefresh_ErrorMessages(t *testing.T) {
 	t.Run("invalid_grant suggests login", func(t *testing.T) {
-		serveToken(t, 400, `{"error":"invalid_grant","error_codes":[70008]}`)
-		_, err := Refresh(keychain.Entry{Profile: "work", RefreshToken: "rt"})
+		cfg := serveToken(t, 400, `{"error":"invalid_grant","error_codes":[70008]}`)
+		_, err := Refresh(cfg, keychain.Entry{Profile: "work", RefreshToken: "rt"})
 		if err == nil || !strings.Contains(err.Error(), "teamscli auth login --profile work") {
 			t.Errorf("got %v", err)
 		}
 	})
 	t.Run("server error keeps cause, no login hint", func(t *testing.T) {
-		serveToken(t, 502, `bad gateway`)
-		_, err := Refresh(keychain.Entry{Profile: "work", RefreshToken: "rt"})
+		cfg := serveToken(t, 502, `bad gateway`)
+		_, err := Refresh(cfg, keychain.Entry{Profile: "work", RefreshToken: "rt"})
 		var te *TokenError
 		if !errors.As(err, &te) || te.Status != 502 {
 			t.Fatalf("got %v, want wrapped *TokenError 502", err)

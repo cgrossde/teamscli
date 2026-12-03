@@ -23,14 +23,75 @@ import (
 )
 
 const (
-	clientID     = "14d82eec-204b-4c2f-b7e8-296a70dab67e" // Microsoft Graph PowerShell — PKCE public client
-	authorizeURL = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-	graphBase    = "https://graph.microsoft.com/v1.0"
-	scopes       = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
+	defaultClientID = "14d82eec-204b-4c2f-b7e8-296a70dab67e" // Microsoft Graph PowerShell — PKCE public client
+	defaultTenantID = "common"
+	defaultScopes   = "Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access"
+	graphBase       = "https://graph.microsoft.com/v1.0"
 )
 
-// tokenURL is a var so tests can point it at an httptest server.
-var tokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+// OAuthConfig holds the PKCE client configuration. Callers resolve it once via
+// OAuthConfigFromEnv and pass it to Login and Refresh.
+type OAuthConfig struct {
+	ClientID     string
+	TenantID     string
+	Scopes       string
+	TokenURL     string
+	AuthorizeURL string
+}
+
+// OAuthConfigFromEnv builds an OAuthConfig from environment variables, falling
+// back to compiled-in defaults. Recognised variables:
+//
+//	TEAMSCLI_CLIENT_ID  — OAuth application (client) ID
+//	TEAMSCLI_TENANT_ID  — Azure AD tenant ID or "common"
+//	TEAMSCLI_SCOPES     — space-separated OAuth scope list
+func OAuthConfigFromEnv() OAuthConfig {
+	clientID := defaultClientID
+	if v := os.Getenv("TEAMSCLI_CLIENT_ID"); v != "" {
+		clientID = v
+	}
+	tenantID := defaultTenantID
+	if v := os.Getenv("TEAMSCLI_TENANT_ID"); v != "" {
+		tenantID = v
+	}
+	scopes := defaultScopes
+	if v := os.Getenv("TEAMSCLI_SCOPES"); v != "" {
+		scopes = v
+	}
+	return newOAuthConfig(clientID, tenantID, scopes)
+}
+
+// newOAuthConfig builds an OAuthConfig for a client/tenant/scope set.
+func newOAuthConfig(clientID, tenantID, scopes string) OAuthConfig {
+	base := "https://login.microsoftonline.com/" + tenantID + "/oauth2/v2.0/"
+	return OAuthConfig{
+		ClientID:     clientID,
+		TenantID:     tenantID,
+		Scopes:       scopes,
+		TokenURL:     base + "token",
+		AuthorizeURL: base + "authorize",
+	}
+}
+
+// OAuthConfigFromEntry returns the OAuth configuration stored with a profile.
+// Empty fields fall back to the compiled-in defaults, so an entry written by
+// upstream teamscli (no stored config) refreshes with the defaults, and a
+// future change to the default scopes reaches those profiles automatically.
+func OAuthConfigFromEntry(e keychain.Entry) OAuthConfig {
+	clientID := e.ClientID
+	if clientID == "" {
+		clientID = defaultClientID
+	}
+	tenantID := e.TenantID
+	if tenantID == "" {
+		tenantID = defaultTenantID
+	}
+	scopes := e.Scopes
+	if scopes == "" {
+		scopes = defaultScopes
+	}
+	return newOAuthConfig(clientID, tenantID, scopes)
+}
 
 // Login performs the PKCE authorization-code flow and returns a populated
 // keychain.Entry. The browser is opened via Chrome with corporate SSO certificate
@@ -40,14 +101,13 @@ var tokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 // but before Chrome is closed. It is intended for the Plane A CDP flow, which
 // attaches to the same Chrome instance. Its error is returned as callbackErr;
 // a non-nil callbackErr does not abort the login itself.
-func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context.Context) error) (entry keychain.Entry, loginErr error, callbackErr error) {
+func Login(ctx context.Context, cfg OAuthConfig, profile string, whileChromeOpen func(ctx context.Context) error) (entry keychain.Entry, loginErr error, callbackErr error) {
 	verifier, challenge, err := GenerateVerifier()
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("generate PKCE verifier: %w", err), nil
 	}
 
-	// Port 3199 is hardcoded: the 14d82eec app registration only allows specific
-	// redirect URIs and does not permit arbitrary ephemeral ports (AADSTS50011).
+	// Port 3199 is hardcoded: the app registration redirect URI is http://localhost:3199.
 	ln, err := net.Listen("tcp", "127.0.0.1:3199")
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("bind port 3199 for OAuth callback: %w\n(is another teamscli login already in progress?)", err), nil
@@ -55,13 +115,13 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 	redirectURI := "http://localhost:3199"
 
 	q := url.Values{}
-	q.Set("client_id", clientID)
+	q.Set("client_id", cfg.ClientID)
 	q.Set("response_type", "code")
 	q.Set("redirect_uri", redirectURI)
-	q.Set("scope", scopes)
+	q.Set("scope", cfg.Scopes)
 	q.Set("code_challenge", challenge)
 	q.Set("code_challenge_method", "S256")
-	authURL := authorizeURL + "?" + q.Encode()
+	authURL := cfg.AuthorizeURL + "?" + q.Encode()
 
 	codeCh := make(chan string, 1)
 	srv := &http.Server{}
@@ -107,13 +167,13 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 
 	tokCtx, cancel := context.WithTimeout(ctx, TokenTimeout)
 	defer cancel()
-	tok, err := postToken(tokCtx, url.Values{
+	tok, err := postToken(tokCtx, cfg.TokenURL, url.Values{
 		"grant_type":    {"authorization_code"},
 		"code":          {code},
 		"redirect_uri":  {redirectURI},
-		"client_id":     {clientID},
+		"client_id":     {cfg.ClientID},
 		"code_verifier": {verifier},
-		"scope":         {scopes},
+		"scope":         {cfg.Scopes},
 	})
 	if err != nil {
 		return keychain.Entry{}, fmt.Errorf("token exchange: %w", err), callbackErr
@@ -124,26 +184,39 @@ func Login(ctx context.Context, profile string, whileChromeOpen func(ctx context
 		return keychain.Entry{}, fmt.Errorf("fetch user principal name: %w", err), callbackErr
 	}
 
-	return keychain.Entry{
+	// Persist only values that differ from the compiled-in defaults. Default
+	// profiles stay empty, so a later release can change defaultScopes and
+	// every default profile picks it up without a new login.
+	entry = keychain.Entry{
 		Profile:      profile,
 		AccessToken:  tok.AccessToken,
 		RefreshToken: tok.RefreshToken,
 		ExpiresAt:    time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second),
 		Account:      upn,
-	}, nil, callbackErr
+	}
+	if cfg.ClientID != defaultClientID {
+		entry.ClientID = cfg.ClientID
+	}
+	if cfg.TenantID != defaultTenantID {
+		entry.TenantID = cfg.TenantID
+	}
+	if cfg.Scopes != defaultScopes {
+		entry.Scopes = cfg.Scopes
+	}
+	return entry, nil, callbackErr
 }
 
 // Refresh exchanges e's Graph refresh token for a new access token and returns
 // e with the Graph fields updated; every other field is preserved. A rejected
 // grant yields a corrective error directing the user to log in again.
-func Refresh(e keychain.Entry) (keychain.Entry, error) {
+func Refresh(cfg OAuthConfig, e keychain.Entry) (keychain.Entry, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), TokenTimeout)
 	defer cancel()
-	tok, err := postToken(ctx, url.Values{
+	tok, err := postToken(ctx, cfg.TokenURL, url.Values{
 		"grant_type":    {"refresh_token"},
 		"refresh_token": {e.RefreshToken},
-		"client_id":     {clientID},
-		"scope":         {scopes},
+		"client_id":     {cfg.ClientID},
+		"scope":         {cfg.Scopes},
 	})
 	if err != nil {
 		var te *TokenError
@@ -164,11 +237,16 @@ func Refresh(e keychain.Entry) (keychain.Entry, error) {
 
 // GetValidToken returns a non-expired access token for profile, refreshing
 // automatically when needed. It saves the updated entry back to the keychain.
+// The profile's stored OAuth configuration decides everything; environment
+// variables only affect Login.
 func GetValidToken(profile string) (string, error) {
 	e, err := loadEntry(profile)
 	if err != nil {
 		return "", err
 	}
+
+	cfg := OAuthConfigFromEntry(e)
+
 	if graphTokenValid(e) {
 		return e.AccessToken, nil
 	}
@@ -184,7 +262,7 @@ func GetValidToken(profile string) (string, error) {
 			token = e.AccessToken
 			return nil
 		}
-		refreshed, err := Refresh(e)
+		refreshed, err := Refresh(cfg, e)
 		if err != nil {
 			return err
 		}
@@ -194,6 +272,44 @@ func GetValidToken(profile string) (string, error) {
 		return nil
 	})
 	return token, err
+}
+
+// AccessTokenScopes decodes the scopes granted to a delegated Graph access
+// token. The token signature is not verified: the token came from our own
+// token endpoint, and this is only used to choose an execution path.
+//
+// Delegated v2 tokens carry a space-separated "scp" claim. A few token shapes
+// use "scopes" instead; both are handled. An absent claim yields an empty set.
+func AccessTokenScopes(token string) (map[string]struct{}, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("access token is not a JWT")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("decode access token payload: %w", err)
+		}
+	}
+
+	var claims struct {
+		Scp    string `json:"scp"`
+		Scopes string `json:"scopes"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, fmt.Errorf("decode access token claims: %w", err)
+	}
+
+	raw := claims.Scp
+	if raw == "" {
+		raw = claims.Scopes
+	}
+	granted := make(map[string]struct{})
+	for _, scope := range strings.Fields(raw) {
+		granted[strings.ToLower(scope)] = struct{}{}
+	}
+	return granted, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -216,7 +332,7 @@ func graphTokenValid(e keychain.Entry) bool {
 }
 
 // postToken POSTs form values to tokenURL and decodes the response.
-func postToken(ctx context.Context, vals url.Values) (TokenResponse, error) {
+func postToken(ctx context.Context, tokenURL string, vals url.Values) (TokenResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(vals.Encode()))
 	if err != nil {
 		return TokenResponse{}, fmt.Errorf("build token request: %w", err)

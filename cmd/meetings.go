@@ -10,7 +10,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cgrossde/teamscli/internal/browser"
 	"github.com/cgrossde/teamscli/internal/graph"
 	"github.com/cgrossde/teamscli/internal/idcache"
 	"github.com/cgrossde/teamscli/internal/keychain"
@@ -31,6 +30,8 @@ func NewMeetingsCmd() *cobra.Command {
 		newMeetingsListCmd(),
 		newMeetingsShowCmd(),
 		newMeetingsTranscriptCmd(),
+		newMeetingsTranscriptsCmd(),
+		newMeetingAcquireTranscriptsCmd(),
 		newMeetingsRecordingsCmd(),
 	)
 	return cmd
@@ -267,51 +268,55 @@ The event ID comes from 'teamscli meetings list --json' (id field).`,
 
 func newMeetingsTranscriptCmd() *cobra.Command {
 	var (
-		profile      string
-		asVTT        bool
-		asJSON       bool
-		profileDir   string
+		flags        transcriptFetchFlags
 		recordingURL string
-		timeout      int
-		noHeadless   bool
 	)
 
 	cmd := &cobra.Command{
-		Use:   "transcript [chat:chatId]",
-		Short: "Fetch transcript for a recorded Teams meeting",
-		Long: `Fetch the transcript for a recorded Teams meeting.
+		Use:   "transcript [ref]",
+		Short: "Fetch a Teams meeting transcript",
+		Long: `Fetch a Teams meeting transcript.
 
-Provide either the meeting chat ref (chat:<chatId>) or --recording-url with a
-specific SharePoint recording URL from 'teamscli meetings recordings --json'.
+Provide a ref — transcript:<meetingId>:<transcriptId>, event:<eventId>,
+meeting:<join-url>, meeting:<onlineMeetingId>, or chat:<chatId> — or pass
+--recording-url with a specific SharePoint recording URL from
+'teamscli meetings recordings --json'.
 
-How it works (no admin consent required):
-  1. With a chat ref, scans the meeting chat for the latest completed recording.
-     With --recording-url, uses that exact recording and skips chat discovery.
-  2. Opens the recording URL in headless Chrome using the teamscli Chrome profile
-     (~/.config/teamscli/chrome-profile), which already has the corporate SSO session
-     from 'teamscli auth login'. Waits for the page to establish the SharePoint
-     session (detected by the "Read transcript" element appearing).
-  3. Calls three SharePoint REST endpoints from within the page context (using
-     session cookies) to resolve the recording file, list its transcripts, and
-     download the full speaker-attributed JSON in a single request.
+Supported refs:
+  transcript:<meetingId>:<transcriptId>   direct Graph download
+  event:<eventId>                         calendar event; resolves the join URL
+  meeting:<join-url>                      Teams meetup-join URL
+  meeting:<onlineMeetingId>               opaque Graph online meeting ID
+  chat:<chatId>                           meeting chat (browser path)
 
-Requirements:
-  - 'teamscli auth login' must have been run at least once (populates the Chrome
-    profile with the corporate SSO session).
-  - The selected recording must have a transcript.
-  - Google Chrome or Chromium must be installed.`,
-		Example: `  teamscli meetings transcript chat:19:abc123@unq.gbl.spaces
+The default --source auto uses the Graph transcript API when the access token
+has the required scopes (OnlineMeetings.Read, OnlineMeetingTranscript.Read.All)
+and automatically falls back to the headless-Chrome/SharePoint path when those
+scopes are absent. The fallback prints a note to stderr; stdout stays clean.
+Use --source graph to force Graph (and get a corrective error instead of a
+fallback), or --source browser to force Chrome.
+
+The browser path scans the meeting chat for a completed recording, then
+downloads the full speaker-attributed transcript via the SharePoint session in
+the teamscli Chrome profile. With --recording-url it uses that exact recording
+and skips chat discovery. It requires 'teamscli auth login' to have run at
+least once, a completed recording, and Google Chrome or Chromium.`,
+		Example: `  teamscli meetings transcript transcript:<meeting-id>:<transcript-id>
+  teamscli meetings transcript event:AAMkADI2YWY...
+  teamscli meetings transcript meeting:https://teams.microsoft.com/l/meetup-join/...
+  teamscli meetings transcript chat:19:abc123@unq.gbl.spaces --source browser
   teamscli meetings transcript --recording-url 'https://contoso-my.sharepoint.com/:v:/p/alice_smith/example'
-  teamscli meetings transcript --recording-url 'https://contoso-my.sharepoint.com/:v:/p/alice_smith/example' --json`,
+  teamscli meetings transcript event:AAMkADI2YWY... --vtt
+  teamscli meetings transcript transcript:<meeting-id>:<transcript-id> --json`,
 		Args: func(cmd *cobra.Command, args []string) error {
 			if len(args) > 1 {
 				return cobra.MaximumNArgs(1)(cmd, args)
 			}
+			if recordingURL != "" && len(args) != 0 {
+				return fmt.Errorf("ref and --recording-url are mutually exclusive")
+			}
 			if recordingURL == "" && len(args) == 0 {
 				return fmt.Errorf("provide a chat ref or --recording-url")
-			}
-			if recordingURL != "" && len(args) != 0 {
-				return fmt.Errorf("chat ref and --recording-url are mutually exclusive")
 			}
 			if recordingURL != "" {
 				return validateSharePointRecordingURL(recordingURL)
@@ -319,98 +324,24 @@ Requirements:
 			return nil
 		},
 		RunE: func(c *cobra.Command, args []string) error {
-			ctx := context.Background()
-			info := graph.RecordingInfo{RecordingURL: recordingURL}
-
-			if recordingURL == "" {
-				if profile == "" {
-					var err error
-					profile, err = keychain.ResolveDefault()
-					if err != nil {
-						return fmt.Errorf("no profile — run: teamscli auth login")
-					}
-				}
-
-				cache := cacheFor(profile)
-				r, err := graph.ParseRef(args[0], cache)
-				if err != nil {
-					return err
-				}
-				if r.Kind != graph.RefChat {
-					return fmt.Errorf("transcript requires a chat ref (chat:<chatId>); got %q", args[0])
-				}
-
-				client, err := graph.NewClient(profile)
-				if err != nil {
-					return fmt.Errorf("auth: %w; run: teamscli auth login", err)
-				}
-
-				info, err = graph.FindMeetingRecordingURL(ctx, client, r.ChatID)
-				if err != nil {
-					if errors.Is(err, graph.ErrNoRecording) {
-						return fmt.Errorf("no completed recording found in chat %s\n"+
-							"The meeting must have been recorded and the recording must be marked 'success'.\n"+
-							"System messages (callRecordingEventMessageDetail) are only visible in meeting-type chats.", r.ChatID)
-					}
-					return fmt.Errorf("scanning meeting chat for recording: %w", err)
-				}
+			if recordingURL != "" {
+				return runTranscriptRecordingURL(c, recordingURL, flags)
 			}
-
-			if timeout <= 0 {
-				timeout = 90
-			}
-			scrapeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
-			defer cancel()
-
-			result, err := browser.ScrapeTranscript(scrapeCtx, info.RecordingURL, profileDir, !noHeadless)
-			if err != nil {
-				msg := err.Error()
-				if strings.Contains(msg, "access denied") {
-					return err
-				}
-				return fmt.Errorf("transcript scrape failed: %w\n"+
-					"Tip: run 'teamscli auth login' to refresh the Chrome profile session, then retry.", err)
-			}
-
-			out := c.OutOrStdout()
-
-			if asJSON {
-				meetingEnd := ""
-				if !info.MeetingEnd.IsZero() {
-					meetingEnd = info.MeetingEnd.Format(time.RFC3339)
-				}
-				return json.NewEncoder(out).Encode(map[string]any{
-					"topic":        info.Topic,
-					"recordingUrl": info.RecordingURL,
-					"meetingEnd":   meetingEnd,
-					"transcript":   result.Plain,
-				})
-			}
-
-			if asVTT && result.VTT != "" {
-				fmt.Fprint(out, result.VTT)
-				return nil
-			}
-
-			if info.Topic != "" {
-				fmt.Fprintf(out, "=== %s ===\n\n", info.Topic)
-			}
-			if !info.MeetingEnd.IsZero() {
-				fmt.Fprintf(out, "Meeting ended: %s\n\n", info.MeetingEnd.Local().Format("2006-01-02 15:04"))
-			}
-			fmt.Fprintln(out, result.Plain)
-
-			return nil
+			return runTranscriptFetch(c, args, flags)
 		},
 	}
 
-	cmd.Flags().StringVar(&profile, "profile", "", "credential profile")
-	cmd.Flags().BoolVar(&asVTT, "vtt", false, "output raw VTT instead of plain text")
-	cmd.Flags().BoolVar(&asJSON, "json", false, "emit JSON: topic, recordingUrl, meetingEnd, transcript")
-	cmd.Flags().StringVar(&profileDir, "chrome-profile", "", "Chrome user-data-dir override (default: ~/.config/teamscli/chrome-profile)")
-	cmd.Flags().StringVar(&recordingURL, "recording-url", "", "exact SharePoint recording URL to transcribe")
-	cmd.Flags().IntVar(&timeout, "timeout", 90, "browser timeout in seconds")
-	cmd.Flags().BoolVar(&noHeadless, "no-headless", false, "open a visible Chrome window (for debugging SSO issues)")
+	cmd.Flags().StringVar(&flags.Profile, "profile", "", "credential profile")
+	cmd.Flags().StringVar(&flags.Source, "source", "auto", "transcript source: auto, graph, or browser")
+	cmd.Flags().StringVar(&flags.ID, "id", "", "transcript ID to select when a meeting has several transcripts")
+	cmd.Flags().StringVar(&flags.Date, "date", "", "select the transcript created on this UTC date (YYYY-MM-DD)")
+	cmd.Flags().BoolVar(&flags.VTT, "vtt", false, "output raw VTT (Graph source only)")
+	cmd.Flags().BoolVar(&flags.JSON, "json", false, "emit one JSON object: topic, source, meetingId, transcriptId, createdDateTime, transcript or vtt")
+	cmd.Flags().StringVar(&flags.Out, "out", "", "write the transcript to a file (0600, no overwrite) instead of stdout")
+	cmd.Flags().StringVar(&recordingURL, "recording-url", "", "exact SharePoint recording URL to transcribe (browser source)")
+	cmd.Flags().StringVar(&flags.ChromeProfile, "chrome-profile", "", "Chrome user-data-dir override (browser source; default: ~/.config/teamscli/chrome-profile)")
+	cmd.Flags().IntVar(&flags.Timeout, "timeout", 90, "browser timeout in seconds")
+	cmd.Flags().BoolVar(&flags.NoHeadless, "no-headless", false, "open a visible Chrome window (browser source; for debugging SSO issues)")
 	return cmd
 }
 

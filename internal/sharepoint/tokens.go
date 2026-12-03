@@ -1,6 +1,6 @@
-// Package sharepoint acquires SharePoint-scoped access tokens via the Graph
-// PowerShell refresh-token grant. These tokens are distinct from Graph API
-// tokens; they target a specific SharePoint tenant host.
+// Package sharepoint acquires SharePoint-scoped access tokens with the
+// profile's refresh token. These tokens are distinct from Graph API tokens;
+// they target a specific SharePoint tenant host.
 package sharepoint
 
 import (
@@ -18,12 +18,13 @@ import (
 )
 
 const (
-	tokenExpiryMargin       = 5 * time.Minute
-	graphPowerShellClientID = "14d82eec-204b-4c2f-b7e8-296a70dab67e"
+	tokenExpiryMargin = 5 * time.Minute
+	defaultSPTokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 )
 
-// spTokenURL is a var so tests can point it at an httptest server.
-var spTokenURL = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
+// spTokenURL is a var so tests can point it at an httptest server. When it
+// differs from the default, it overrides the profile's token endpoint.
+var spTokenURL = defaultSPTokenURL
 
 // ErrInvalidGrant is returned when the SharePoint token exchange fails due to
 // an invalid or expired refresh token.
@@ -69,10 +70,19 @@ func (m *TokenManager) GetToken(ctx context.Context, tenantHost string) (string,
 		if err != nil {
 			return fmt.Errorf("sharepoint: load keychain for profile %q: %w", m.profile, err)
 		}
-		tok, err = postSharePointToken(ctx, m.profile, url.Values{
+		// Use the client and tenant that issued the refresh token. A custom
+		// TEAMSCLI_CLIENT_ID belongs to a different app, and exchanging its
+		// token against the hard-coded Graph PowerShell client fails with a
+		// misleading invalid_grant.
+		cfg := graph.OAuthConfigFromEntry(e)
+		endpoint := cfg.TokenURL
+		if spTokenURL != defaultSPTokenURL {
+			endpoint = spTokenURL
+		}
+		tok, err = postSharePointToken(ctx, m.profile, endpoint, url.Values{
 			"grant_type":    {"refresh_token"},
 			"refresh_token": {e.RefreshToken},
-			"client_id":     {graphPowerShellClientID},
+			"client_id":     {cfg.ClientID},
 			"scope":         {scope},
 		})
 		if err != nil {
@@ -109,10 +119,14 @@ func TenantHostFromURL(rawURL string) string {
 }
 
 // postSharePointToken calls the token endpoint with the given form values.
-func postSharePointToken(ctx context.Context, profile string, vals url.Values) (graph.TokenResponse, error) {
+func postSharePointToken(ctx context.Context, profile, endpoint string, vals url.Values) (graph.TokenResponse, error) {
 	ctx, cancel := context.WithTimeout(ctx, graph.TokenTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, spTokenURL,
+	requestURL := endpoint
+	if requestURL == "" {
+		requestURL = defaultSPTokenURL
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL,
 		strings.NewReader(vals.Encode()))
 	if err != nil {
 		return graph.TokenResponse{}, fmt.Errorf("build SharePoint token request: %w", err)
