@@ -67,6 +67,14 @@ Three problems teamscli solves that a raw API call doesn't:
 
 ## Install
 
+**Brew:**
+```
+brew tap cgrossde/tap
+brew trust cgrossde/tap
+brew install teamscli
+```
+
+**From source:**
 Requires Go 1.23+ and macOS (Keychain storage).
 
 ```sh
