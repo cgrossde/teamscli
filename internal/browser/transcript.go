@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,20 +47,27 @@ func newChromeContext(ctx context.Context, profileDir string, headless bool) (co
 	if err != nil {
 		return nil, nil, err
 	}
-	opts := append(chromedp.DefaultExecAllocatorOptions[:],
+	// Do NOT use chromedp.DefaultExecAllocatorOptions: it sets enable-automation=true
+	// and password-store=basic, which cause SharePoint/AAD to reject the existing
+	// SSO session and prompt for login. Build the option list from scratch so the
+	// Chrome profile's stored session cookies are accepted as-is.
+	opts := []chromedp.ExecAllocatorOption{
 		chromedp.ExecPath(chromeBin),
 		chromedp.UserDataDir(profileDir),
 		chromedp.Flag("headless", headless),
-		chromedp.Flag("no-sandbox", true),
 		chromedp.Flag("no-first-run", true),
 		chromedp.Flag("no-default-browser-check", true),
+		chromedp.Flag("no-restore-last-session", true),
+		chromedp.Flag("disable-session-crashed-bubble", true),
 		chromedp.Flag("use-mock-keychain", false),
 		chromedp.Flag("auto-select-certificate-for-urls",
 			`{"pattern":"https://login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
 		chromedp.Flag("auto-select-certificate-for-urls",
 			`{"pattern":"https://login.microsoft.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
+		chromedp.Flag("auto-select-certificate-for-urls",
+			`{"pattern":"https://certauth.login.microsoftonline.com","filter":{"ISSUER":{"CN":"Acme Corp SSO CA G2"}}}`),
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
-	)
+	}
 	allocCtx, allocCancel := chromedp.NewExecAllocator(ctx, opts...)
 	cdpCtx, cdpCancel := chromedp.NewContext(allocCtx)
 	return cdpCtx, func() {
@@ -210,22 +218,35 @@ func ScrapeTranscript(ctx context.Context, recordingURL string, profileDir strin
 	}
 	defer cdpCancel()
 
+	// Derive the SharePoint tenant root (e.g. https://contoso-my.sharepoint.com/)
+	// from the recording URL so we can pre-warm the FedAuth session cookie before
+	// navigating to the recording page. SharePoint issues FedAuth only after a
+	// successful sso_reload round-trip through AAD; that round-trip completes
+	// silently as long as the AAD session cookies (esctx-*) written by auth login
+	// are present in the Chrome profile. Without this step the recording page
+	// triggers its own sso_reload and shows a login wall instead of the transcript.
+	spRoot, err := sharePointRoot(recordingURL)
+	if err != nil {
+		return TranscriptResult{}, fmt.Errorf("parsing recording URL: %w", err)
+	}
+
 	var jsonBody string
 
 	err = chromedp.Run(cdpCtx,
-		// Navigate to the recording page. This establishes the SharePoint SSO
-		// session from the Chrome profile, which all subsequent fetch() calls
-		// inside the page will use via cookies.
-		chromedp.Navigate(recordingURL),
+		// Step 1: navigate to the SharePoint tenant root to trigger and complete
+		// the sso_reload / FedAuth exchange before we need it on the recording page.
+		chromedp.Navigate(spRoot),
+		chromedp.ActionFunc(func(ctx context.Context) error {
+			return waitForFedAuth(ctx, 30*time.Second)
+		}),
 
-		// Wait until the page has settled enough that SharePoint's own auth
-		// cookies are active. We detect this by waiting for the main player
-		// element or a known nav element to appear.
+		// Step 2: navigate to the recording page now that FedAuth is set.
+		chromedp.Navigate(recordingURL),
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			return waitForText(ctx, "Read transcript", 30*time.Second)
 		}),
 
-		// Execute the three-step API chain from within the page (uses SP cookies).
+		// Step 3: fetch the transcript JSON via SharePoint REST APIs from page context.
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			return fetchTranscriptJSON(ctx, recordingURL, &jsonBody)
 		}),
@@ -396,6 +417,45 @@ func renderPlainText(entries []transcriptEntry) string {
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+// sharePointRoot returns the scheme+host root of a SharePoint URL,
+// e.g. "https://contoso-my.sharepoint.com/".
+func sharePointRoot(rawURL string) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("no host in recording URL %q", rawURL)
+	}
+	return u.Scheme + "://" + u.Host + "/", nil
+}
+
+// waitForFedAuth polls the cookie store until a FedAuth cookie is present for
+// the current origin, indicating the SharePoint SSO exchange completed.
+func waitForFedAuth(ctx context.Context, timeout time.Duration) error {
+	script := `(function(){
+  return document.cookie.split(';').some(function(c){
+    return c.trim().startsWith('FedAuth=');
+  });
+})()`
+	deadline := time.Now().Add(timeout)
+	for {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("timed out waiting for SharePoint FedAuth cookie — run: teamscli auth login")
+		}
+		var found bool
+		if err := chromedp.Evaluate(script, &found).Do(ctx); err != nil {
+			return err
+		}
+		if found {
+			return nil
+		}
+		if err := chromedp.Sleep(1 * time.Second).Do(ctx); err != nil {
+			return err
+		}
+	}
+}
 
 // waitForText polls until a visible element with exactly the given trimmed
 // innerText appears, or until timeout elapses.

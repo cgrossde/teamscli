@@ -1,6 +1,6 @@
 # meetings
 
-Browse Teams meetings sourced from your Outlook calendar and fetch transcripts from SharePoint recordings.
+Browse Teams meetings sourced from your Outlook calendar and fetch transcripts via the Graph transcript API, with a SharePoint/browser fallback for tenants without transcript consent.
 
 ## Subcommands
 
@@ -8,7 +8,9 @@ Browse Teams meetings sourced from your Outlook calendar and fetch transcripts f
 |---|---|
 | `meetings list` | List upcoming/recent Teams meetings from your calendar |
 | `meetings show <eventId>` | Show full details for one meeting (alias for `calendar show`) |
-| `meetings transcript [chat:chatId]` | Fetch the full speaker-attributed transcript for the latest or an explicitly selected recording |
+| `meetings transcript <ref>` | Fetch a transcript via Graph or the SharePoint browser fallback (latest or `--recording-url` selected recording) |
+| `meetings transcripts <ref>` | List the transcripts attached to a meeting (Graph) |
+| `meetings acquire-transcripts` | Download every transcript in a date range (Graph) |
 | `meetings recordings <chat:chatId>` | List recording URLs from a meeting chat |
 
 ---
@@ -127,75 +129,254 @@ This subcommand is an alias for `teamscli calendar show <eventId>`. It calls `GE
 ### Usage
 
 ```
-teamscli meetings transcript <chat:chatId> [--vtt] [--json] [--timeout N] [--chrome-profile <dir>] [--profile <name>]
-teamscli meetings transcript --recording-url <sharepoint-url> [--vtt] [--json] [--timeout N] [--chrome-profile <dir>]
+teamscli meetings transcript <ref> [--source auto|graph|browser] [--id <transcriptId>] [--date YYYY-MM-DD] [--vtt] [--json] [--out <path>] [--profile <name>]
+teamscli meetings transcript --recording-url <sharepoint-url> [--json] [--out <path>] [--timeout N] [--chrome-profile <dir>]
 ```
 
-Fetches the full speaker-attributed transcript for a recorded Teams meeting. Provide exactly one recording selector:
+Fetches a speaker-attributed Teams meeting transcript. The ref determines which backend can serve it. Alternatively, `--recording-url` selects an exact SharePoint recording and uses the browser path; get the URL from `teamscli meetings recordings <chat-ref> --json` and use this form for older recordings in a recurring meeting chat.
 
-- A meeting chat ref (`chat:<chatId>`) selects the latest completed recording found in that chat.
-- `--recording-url` selects that exact SharePoint recording. Get the URL from `teamscli meetings recordings <chat-ref> --json`; use this form for older recordings in a recurring meeting chat.
+| Ref | `--source auto` | Graph path | Browser path |
+|---|---|---|---|
+| `transcript:<meetingId>:<transcriptId>` | Graph if the transcript scope is present, otherwise an error | Direct download | Not available |
+| `event:<eventId>` | Graph if both scopes are present, otherwise browser | Load event → join URL → resolve → list → date-filter → download | Load event → join URL → chat ID → scrape the recording |
+| `meeting:<join-url>` | Graph if both scopes are present, otherwise browser | Resolve → list → select → download | Derive chat ID → scrape the recording |
+| `meeting:<onlineMeetingId>` | Graph if the transcript scope is present, otherwise an error | List → select → download | Not available |
+| `chat:<chatId>` | Browser | Not supported (a chat has no join URL) | Existing recording scrape |
 
-### How it works
+### Source selection
 
-1. **Select the recording URL.** With a chat ref, scans the meeting chat for a completed `callRecordingEventMessageDetail` system message (requires `Chat.ReadWrite`). With `--recording-url`, uses the supplied SharePoint URL and skips Graph chat discovery.
+Transcript scopes are **opt-in**. The default OAuth request does not include
+`OnlineMeetings.Read` or `OnlineMeetingTranscript.Read.All`; users without
+admin consent can log in normally and the command falls back to the browser
+path automatically.
 
-2. **Establish a SharePoint session.** Opens the recording URL in headless Chrome using the Chrome profile populated by `teamscli auth login` (`~/.config/teamscli/chrome-profile`). This profile carries the corporate SSO session and AAD cookies, which SharePoint accepts as authentication. No separate login is required.
+- `--source auto` (default): decode the access token's granted scopes. Use
+  Graph when the scopes required by the ref are present; otherwise use the
+  browser path when one exists. A fallback prints a note to stderr — stdout
+  stays clean, including in `--json` mode.
+- `--source graph`: force Graph. If the scopes are missing or Graph denies
+  access, return a corrective error instead of launching Chrome.
+- `--source browser`: force the headless-Chrome/SharePoint path.
 
-3. **Resolve the file identity.** Calls `_api/v2.1/shares/u!{base64url(recordingURL)}/driveItem` from within the page (using SP session cookies) to get the `driveId` and `itemId` for the recording file. This works for any SharePoint URL format including short-form share links.
+Fallback is only attempted for permission/consent failures (HTTP 403). It is
+not attempted for 401, 404, 429, or 5xx responses.
 
-4. **List transcripts.** Calls `_api/v2.1/drives/{driveId}/items/{itemId}/media/transcripts` to get the transcript metadata. Selects the default transcript.
+### Graph path
 
-5. **Fetch transcript content.** Calls `_api/v2.1/drives/{driveId}/items/{itemId}/media/transcripts/{txId}/streamContent?format=json` to download the full speaker-attributed JSON transcript in a single request. Returns every utterance for the entire meeting regardless of length.
+1. Resolve the online meeting from the ref (`event:` → calendar event;
+   `meeting:` join URL → `/me/onlineMeetings?$filter=JoinWebUrl eq '…'`).
+2. `GET /me/onlineMeetings/{meetingId}/transcripts?$select=id,createdDateTime`.
+3. Select the transcript (`--id`, `--date`, or the event occurrence date;
+   newest wins).
+4. `GET /me/onlineMeetings/{meetingId}/transcripts/{transcriptId}/content?$format=text/vtt`.
+5. Convert the VTT to `Speaker: text` unless `--vtt` is passed.
 
-### Why browser automation
+Requires `OnlineMeetings.Read` (for `event:`/join-URL resolution) and
+`OnlineMeetingTranscript.Read.All` in `TEAMSCLI_SCOPES`, with admin consent.
+See [auth.md](auth.md) for the app-registration and tenant requirements.
 
-The Microsoft Graph API exposes transcript endpoints (`/me/onlineMeetings/{id}/transcripts`) but they require `OnlineMeetingTranscript.Read.All`, which needs admin consent and is not available in the Microsoft 365 tenant. The SharePoint `_api` endpoints used here only require the user's own SharePoint session — no admin consent, no elevated scopes.
+### Browser path
 
-### Requirements
+1. Select the recording URL. With a `chat:` ref, scan the meeting chat for a
+   completed `callRecordingEventMessageDetail` system message
+   (`Chat.ReadWrite`). With `--recording-url`, use the supplied SharePoint URL
+   and skip chat discovery.
+2. Open the recording URL in headless Chrome using the profile populated by
+   `teamscli auth login`.
+3. Resolve the SharePoint file, list transcripts, select the default
+   transcript, and download the speaker-attributed JSON from
+   `streamContent?format=json`.
 
-- `teamscli auth login` must have been run at least once (populates `~/.config/teamscli/chrome-profile`)
-- The selected recording must have a transcript
-- Google Chrome or Chromium must be installed
+Use this path for `chat:` refs, `--recording-url`, and tenants where Graph
+transcript access is not consented or is disabled by an administrator.
+
+Requirements:
+
+- `teamscli auth login` must have been run at least once (populates
+  `~/.config/teamscli/chrome-profile`).
+- The selected recording must have a transcript.
+- Google Chrome or Chromium must be installed.
 
 ### Flags
 
 | Flag | Type | Description |
 |---|---|---|
-| `--recording-url <url>` | string | Transcribe this exact HTTPS SharePoint recording instead of discovering the latest recording from a chat ref |
-| `--vtt` | bool | Output raw VTT instead of plain text (unimplemented — `VTT` field is never populated by the browser scrape path; plain text is always returned) |
-| `--json` | bool | Emit a single JSON object with topic, recordingUrl, meetingEnd, transcript |
+| `--source` | string | `auto` (default), `graph`, or `browser` |
+| `--id <transcriptId>` | string | Select a specific transcript when a meeting has several |
+| `--date YYYY-MM-DD` | string | Select the transcript created on this UTC date; defaults to the event's start date (UTC) for `event:` refs |
+| `--recording-url <url>` | string | Transcribe this exact HTTPS SharePoint recording instead of discovering the latest recording from a chat ref (browser source) |
+| `--vtt` | bool | Output raw VTT (Graph path only; the browser path has no VTT payload) |
+| `--json` | bool | Emit one JSON object (schema below) |
+| `--out <path>` | string | Write the payload to a file with `0600` permissions instead of stdout; refuses to overwrite |
 | `--timeout N` | int | Browser timeout in seconds (default: 90) |
-| `--chrome-profile <dir>` | string | Override the Chrome user-data-dir (default: `~/.config/teamscli/chrome-profile`) |
-| `--profile <name>` | string | Credential profile to use (default: the configured default profile) |
+| `--chrome-profile <dir>` | string | Override the Chrome user-data-dir (browser source; default: `~/.config/teamscli/chrome-profile`) |
+| `--no-headless` | bool | Open a visible Chrome window (browser source; for SSO debugging) |
+| `--profile <name>` | string | Credential profile (default: the configured default profile) |
 
 ### Output format
 
 #### Plain text
 
-Speaker-labelled paragraphs. Consecutive utterances from the same speaker are merged under one label.
-
 ```
-=== Meeting Title ===
+=== Weekly Engineering Sync ===
 
-Meeting ended: 2026-05-07 17:59
+Meeting ended: 2026-11-05 15:00
 
-Carter, Alex: ...the main concern is latency, not just throughput.
-Johansson, Lisa: Right, and when I look at the data, the bottleneck is clearly in the handoff layer.
-Carter, Alex: Thanks Lisa, that's a helpful framing.
-
-[exit:0 | 10s]
+Alice Smith: The main concern is latency, not just throughput.
+Bob Jones: Right, and the bottleneck is in the handoff layer.
+Alice Smith: That matches what I saw.
 ```
 
 #### JSON mode (`--json`)
 
+Without `--vtt`:
+
 ```json
 {
-  "topic":        "string — meeting chat topic, or empty string",
-  "recordingUrl": "string — SharePoint recording URL",
-  "meetingEnd":   "string — RFC 3339 timestamp from chat discovery; empty with --recording-url",
-  "transcript":   "string — plain text with speaker labels, same as default output"
+  "topic":           "string — calendar subject or meeting chat topic",
+  "recordingUrl":    "string — SharePoint recording URL (browser path only)",
+  "meetingEnd":      "string — RFC 3339 timestamp from chat discovery; empty with --recording-url",
+  "source":          "graph | browser",
+  "meetingId":       "string — online meeting ID (Graph path only)",
+  "transcriptId":    "string — transcript ID (Graph path only)",
+  "createdDateTime": "string — RFC 3339 timestamp (Graph path only)",
+  "transcript":      "string — plain text with speaker labels"
 }
+```
+
+With `--vtt`, the object contains `vtt` instead of `transcript`.
+
+With `--out`, a `path` field is added and the payload is written to that file.
+
+
+---
+
+## `meetings transcripts`
+
+### Usage
+
+```
+teamscli meetings transcripts <ref> [--date YYYY-MM-DD] [--limit N] [--json] [--profile <name>]
+```
+
+Lists the transcripts attached to a meeting using the Graph transcript API.
+Graph-only: there is no browser equivalent for transcript metadata. The ref can
+be an `event:`, `meeting:` (join URL or online meeting ID), or `transcript:`
+ref.
+
+Requires `OnlineMeetings.Read` (for event/join-URL resolution) and
+`OnlineMeetingTranscript.Read.All` in `TEAMSCLI_SCOPES`.
+
+### Flags
+
+| Flag | Type | Description |
+|---|---|---|
+| `--date YYYY-MM-DD` | string | Keep only transcripts created on this UTC date |
+| `--limit N` | int | Maximum transcripts to list (default: all) |
+| `--json` | bool | Emit NDJSON, one object per transcript |
+| `--profile <name>` | string | Credential profile |
+
+### Output format
+
+#### Plain text
+
+```
+2026-11-05 14:03  transcript:<meeting-id>:<transcript-id>
+    → teamscli meetings transcript transcript:<meeting-id>:<transcript-id>
+```
+
+#### JSON mode (`--json`)
+
+One object per line:
+
+```json
+{"meetingId":"<online-meeting-id>","id":"<transcript-id>","createdDateTime":"2026-11-05T13:03:21Z","ref":"transcript:<meeting-id>:<transcript-id>"}
+```
+
+---
+
+## `meetings acquire-transcripts`
+
+### Usage
+
+```
+teamscli meetings acquire-transcripts --since <date> [--before <date>] --out <dir> [flags]
+```
+
+Downloads every available transcript in an inclusive UTC date range, up to 31
+days. This command has no browser fallback: it requires
+`OnlineMeetings.Read` and `OnlineMeetingTranscript.Read.All`.
+
+### How it works
+
+For each UTC day in the range:
+
+1. `GET /me/calendarView` for that day.
+2. Keep events where `isOnlineMeeting=true`, not cancelled, and a join URL is
+   present.
+3. Resolve the join URL to an online meeting ID.
+4. List the meeting's transcripts.
+5. Keep only transcripts whose `createdDateTime` UTC date matches the day.
+   This prevents a recurring meeting from yielding a different occurrence.
+6. Download the VTT and, optionally, convert it to speaker-labelled text.
+
+Requests are sequential. Throttling (`429`) and transient `5xx` responses are
+retried up to three times. A tenant-wide transcript disablement or a `401`
+aborts the run; a per-meeting `403`/`404` warns and continues.
+
+### Flags
+
+| Flag | Type | Description |
+|---|---|---|
+| `--since <date>` | string | Inclusive UTC start date (required) |
+| `--before <date>` | string | Inclusive UTC end date (default: `--since`) |
+| `--out <dir>` | string | Output directory (required) |
+| `--format vtt\|txt\|both` | string | Output format (default: `both`) |
+| `--force` | bool | Re-download and overwrite manifest-tracked files |
+| `--dry-run` | bool | List what would be downloaded without writing |
+| `--limit N` | int | Max calendar events to inspect per day (default: 100) |
+| `--json` | bool | Emit NDJSON outcome records |
+| `--profile <name>` | string | Credential profile |
+
+Dates accept the same forms as the other commands: `YYYY-MM-DD`, `today`,
+`yesterday`, `7d`, a weekday name, etc.
+
+### Files and idempotence
+
+```
+<out>/
+├── .transcript_manifest.json
+├── 2026-11-05-weekly-engineering-sync-a1b2c3d4.vtt
+└── 2026-11-05-weekly-engineering-sync-a1b2c3d4.txt
+```
+
+- Filenames are `YYYY-MM-DD-<subject-slug>-<8hex>.<ext>`; the 8-hex token is
+  derived from the transcript ID.
+- Files are written with `0600` permissions.
+- `.transcript_manifest.json` stores one entry per `meetingId:transcriptId`
+  with SHA-256 hashes for the raw VTT and cleaned text.
+- Re-running skips entries whose files still match their hashes.
+- Missing files are re-downloaded. A hash mismatch is a fatal error and is
+  never treated as valid evidence.
+- An existing file that is not tracked by the manifest is never overwritten
+  unless `--force` is passed.
+
+### Output format
+
+Plain:
+
+```
+[OK] Downloaded 2026-11-05-weekly-engineering-sync-a1b2c3d4
+[SKIP] Weekly Engineering Sync  <transcript-id>
+```
+
+Warnings go to stderr in plain mode. In `--json` mode, one NDJSON record per
+outcome is written to stdout:
+
+```json
+{"status":"downloaded","meetingId":"…","transcriptId":"…","subject":"Weekly Engineering Sync","createdDateTime":"…","vttFile":"…","txtFile":"…"}
+{"status":"skipped","meetingId":"…","transcriptId":"…","reason":"already in manifest"}
+{"status":"warning","subject":"…","reason":"…"}
 ```
 
 ---
@@ -279,7 +460,10 @@ teamscli meetings show AAMkADI2YWYwYWYwLWFm... --json | jq .attendees
 # Get the join URL for the next meeting
 teamscli meetings list --json | head -1 | jq -r .joinUrl
 
-# Fetch a meeting transcript (chat ID from chats list --type meeting)
+# Fetch a transcript via Graph (event ref from meetings list --json)
+teamscli meetings transcript event:AAMkADI2YWYwYWYwLWFm...
+
+# Fetch a transcript via the browser fallback (chat ref)
 teamscli meetings transcript chat:19:meeting_abc123@thread.v2
 
 # Transcript as JSON for downstream processing
@@ -287,6 +471,15 @@ teamscli meetings transcript chat:19:meeting_abc123@thread.v2 --json | jq .trans
 
 # Fetch a specific historical recording from a recurring meeting chat
 teamscli meetings transcript --recording-url 'https://contoso-my.sharepoint.com/:v:/p/alice_smith/example' --json
+
+# List available transcripts for a meeting
+teamscli meetings transcripts event:AAMkADI2YWYwYWYwLWFm...
+
+# Download one transcript as JSON
+teamscli meetings transcript transcript:<meeting-id>:<transcript-id> --json | jq .transcript
+
+# Acquire every transcript for a week
+teamscli meetings acquire-transcripts --since 2026-11-01 --before 2026-11-07 --out ~/meeting-transcripts
 # List all recordings for a meeting chat
 teamscli meetings recordings chat:46fe4bf4
 
@@ -298,21 +491,33 @@ teamscli meetings recordings chat:46fe4bf4 --json | jq -r .url
 
 ## Implementation
 
-- `cmd/meetings.go` — `NewMeetingsCmd`, `newMeetingsListCmd`, `newMeetingsShowCmd`, `newMeetingsTranscriptCmd`, `newMeetingsRecordingsCmd`
+- `cmd/meetings.go` — `NewMeetingsCmd`, `newMeetingsListCmd`, `newMeetingsShowCmd`, `newMeetingsTranscriptCmd`, `newMeetingsTranscriptsCmd`, `newMeetingAcquireTranscriptsCmd`, `newMeetingsRecordingsCmd`
+- `cmd/transcripts.go` — ref classification, scope-aware source selection, Graph/browser fetch, rendering
+- `cmd/transcripts_acquire.go` — date-range acquisition, manifest, safe file writes
 - `internal/graph/calendar.go` — `ListCalendarEvents`, `GetCalendarEvent`, `CalendarEvent` struct
+- `internal/graph/transcripts.go` — `ResolveOnlineMeetingID`, `ListMeetingTranscripts`, `GetTranscriptVTT`, `JoinWebURLFilter`
 - `internal/graph/transcript.go` — `FindMeetingRecordingURL`, `FindAllMeetingRecordings`, `RecordingInfo`, `MeetingRecording`, `ErrNoRecording`
-- `internal/graph/meetings.go` — `ParseVTTToText`, `IsVTT` (retained for future use)
+- `internal/graph/meetings.go` — `ParseVTTToText`, `IsVTT`
 - `internal/browser/transcript.go` — `ScrapeTranscript`, SharePoint API fetch logic
 
 ---
 
 ## Internal: SharePoint transcript API
 
-This section documents the SharePoint REST endpoints used by `meetings transcript`. It is not part of the public command interface.
+This section documents the SharePoint REST endpoints used by the browser
+fallback of `meetings transcript`. It is not part of the public command
+interface and is only used for `chat:` refs or when Graph transcript access is
+not granted.
 
 ### Discovery context
 
-The Graph API `OnlineMeetings` transcript endpoints are admin-consent-gated in the Microsoft 365 tenant. The SharePoint Stream video player (accessed via the recording URL) loads the same transcript data via its own REST API, authenticated by the user's SharePoint session cookie (`SPA_RT` + standard SP cookies). These endpoints are accessible to any user who can view the recording — no elevated permissions required.
+The Graph API `OnlineMeetings` transcript endpoints require
+`OnlineMeetingTranscript.Read.All` and tenant admin consent. When that consent
+is unavailable, the SharePoint Stream video player (accessed via the recording
+URL) loads the same transcript data via its own REST API, authenticated by the
+user's SharePoint session cookie (`SPA_RT` + standard SP cookies). These
+endpoints are accessible to any user who can view the recording — no elevated
+permissions required.
 
 The endpoints were discovered by intercepting network traffic on `https://contoso-my.sharepoint.com/personal/{upn}/_layouts/15/stream.aspx?id=...` after clicking "Read transcript".
 

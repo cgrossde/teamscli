@@ -16,13 +16,35 @@ import (
 
 // HTTPError is returned by Client methods when the server responds with a
 // non-2xx status. Callers can type-assert to inspect StatusCode directly.
+// InnerErrorCode carries Microsoft Graph's error.innerError.code value when
+// present (for example "GraphAccessToTranscriptsDisabled").
 type HTTPError struct {
-	StatusCode int
-	Body       string
+	StatusCode     int
+	Body           string
+	InnerErrorCode string
 }
 
 func (e *HTTPError) Error() string {
+	if e.InnerErrorCode != "" {
+		return fmt.Sprintf("HTTP %d (%s): %s", e.StatusCode, e.InnerErrorCode, e.Body)
+	}
 	return fmt.Sprintf("HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+// graphInnerErrorCode extracts error.innerError.code from a Graph error body.
+// It returns "" when the body is not a Graph error object or the code is absent.
+func graphInnerErrorCode(raw []byte) string {
+	var payload struct {
+		Error struct {
+			InnerError struct {
+				Code string `json:"code"`
+			} `json:"innerError"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return payload.Error.InnerError.Code
 }
 
 // Client is a thin wrapper around http.Client that injects a Bearer token and
@@ -31,7 +53,7 @@ type Client struct {
 	hc      *http.Client
 	token   string
 	cache   *idcache.Cache // nil when opened without a profile (tests / one-shot)
-	baseURL string        // overrides graphBase when non-empty (tests only)
+	baseURL string         // overrides graphBase when non-empty (tests only)
 }
 
 // NewClient creates a Client for the given profile, refreshing credentials
@@ -48,6 +70,22 @@ func NewClient(profile string) (*Client, error) {
 		token: tok,
 		cache: cache,
 	}, nil
+}
+
+// HasScopes reports whether the client's access token grants every named
+// scope. It returns false when the token cannot be decoded, which makes
+// callers choose a non-Graph fallback rather than fail.
+func (c *Client) HasScopes(scopes ...string) bool {
+	granted, err := AccessTokenScopes(c.token)
+	if err != nil {
+		return false
+	}
+	for _, scope := range scopes {
+		if _, ok := granted[strings.ToLower(scope)]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // PageResult represents a single page from an OData collection endpoint.
@@ -99,7 +137,11 @@ func (c *Client) do(ctx context.Context, method, path string, body io.Reader, ou
 		if len(snippet) > 200 {
 			snippet = snippet[:200]
 		}
-		return &HTTPError{StatusCode: resp.StatusCode, Body: snippet}
+		return &HTTPError{
+			StatusCode:     resp.StatusCode,
+			Body:           snippet,
+			InnerErrorCode: graphInnerErrorCode(raw),
+		}
 	}
 
 	if out != nil && len(raw) > 0 {
@@ -117,11 +159,25 @@ func (c *Client) Get(ctx context.Context, path string, out any) error {
 
 // GetRaw issues a GET request and returns the raw response bytes.
 func (c *Client) GetRaw(ctx context.Context, path string) ([]byte, error) {
+	return c.getRaw(ctx, path, "")
+}
+
+// GetRawWithAccept issues a GET request with an explicit Accept header and
+// returns the raw response bytes. Used for Graph content negotiation where the
+// $format query parameter cannot express the desired representation.
+func (c *Client) GetRawWithAccept(ctx context.Context, path, accept string) ([]byte, error) {
+	return c.getRaw(ctx, path, accept)
+}
+
+func (c *Client) getRaw(ctx context.Context, path, accept string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.fullURL(path), nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request GET %s: %w", path, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.token)
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -138,7 +194,11 @@ func (c *Client) GetRaw(ctx context.Context, path string) ([]byte, error) {
 		if len(snippet) > 200 {
 			snippet = snippet[:200]
 		}
-		return nil, &HTTPError{StatusCode: resp.StatusCode, Body: snippet}
+		return nil, &HTTPError{
+			StatusCode:     resp.StatusCode,
+			Body:           snippet,
+			InnerErrorCode: graphInnerErrorCode(raw),
+		}
 	}
 	return raw, nil
 }

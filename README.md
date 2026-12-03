@@ -61,7 +61,7 @@ Three problems teamscli solves that a raw API call doesn't:
 
 **Consistent, script-friendly output.** Plain text with a stable structure by default; `--json` switches to NDJSON (one object per line) for scripting and agent consumption. Responses over ~200 lines are automatically truncated with a `grep`/`tail` hint — large chat histories stay manageable. Every response ends with `[exit:0 | Xms]`.
 
-**Full Teams coverage via Plane A.** Channel history, full-text search across all chats and channels, transcript fetch, real-time streaming — none of it is available in the public Graph API. teamscli speaks the same internal protocol the Teams web client uses, acquired silently during login.
+**Full Teams coverage via Plane A.** Channel history, full-text search across all chats and channels, and real-time streaming are not available in the public Graph API. teamscli speaks the same internal protocol the Teams web client uses, acquired silently during login. Meeting transcripts use the Graph transcript API when the tenant consents to `OnlineMeetingTranscript.Read.All`, and fall back to a SharePoint/browser path otherwise.
 
 ---
 
@@ -110,7 +110,9 @@ teamscli calendar today                  # today's events with join URLs
 teamscli calendar next --show-body       # next upcoming event + body
 teamscli calendar list --since monday    # events since Monday
 teamscli meetings list                   # Teams meetings only, next 7 days
-teamscli meetings transcript chat:46fe4bf4   # speaker-attributed transcript
+teamscli meetings transcript event:AAMkADI2YWY...   # Graph transcript (or browser fallback)
+teamscli meetings transcripts event:AAMkADI2YWY...  # list available transcripts
+teamscli meetings acquire-transcripts --since 7d --out ~/meeting-transcripts  # bulk download
 ```
 
 ### Chats & channels
@@ -231,7 +233,7 @@ Each profile is a separate Keychain entry. `--profile` is optional on every comm
 - [`docs/search.md`](docs/search.md) — full-text (KQL), directory modes, `--in`, `--surface`
 - [`docs/activity.md`](docs/activity.md) — notifications feed, incremental cursor, type taxonomy
 - [`docs/calendar.md`](docs/calendar.md) — calendarView, event schema, drill-down hints
-- [`docs/meetings.md`](docs/meetings.md) — transcript fetch, recordings, browser automation
+- [`docs/meetings.md`](docs/meetings.md) — Graph/browser transcript fetch, bulk acquisition, recordings
 - [`docs/mail.md`](docs/mail.md) — list/show/thread/search, quote-stripping, attachments
 - [`docs/send.md`](docs/send.md) — send/reply, write allowlist, body resolution
 - [`docs/live.md`](docs/live.md) — Trouter WebSocket, event types, reconnection

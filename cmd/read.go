@@ -55,32 +55,34 @@ func NewReadCmd() *cobra.Command {
 			ctx := context.Background()
 			w := cmd.OutOrStdout()
 
-		switch r.Kind {
-		case graph.RefChat:
-			return readChat(ctx, c, w, r, asJSON, cache, origID)
-		case graph.RefChatMessage:
-			return readChatMessage(ctx, c, w, r, asJSON, pretty, origID, cache, profile)
-		case graph.RefChannel:
-			return readChannel(w, r, asJSON, origID)
-		case graph.RefChannelMessage:
-			return readChannelMessage(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
-		case graph.RefChannelReply:
-			return readChannelReply(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
-		case graph.RefEvent:
-			return readEvent(ctx, c, w, r, asJSON, showBody, cache, origID)
-		case graph.RefUser:
-			return readUser(ctx, c, w, r, asJSON, cache, origID, profile)
-		case graph.RefMail:
-			return readMail(ctx, c, w, r, asJSON, origID, cache)
-		case graph.RefMailThread:
-			return readMailThread(ctx, c, w, r, asJSON, origID, cache)
-		case graph.RefBlob:
-			return readBlob(ctx, w, r, asJSON, profile, outPath)
-		case graph.RefSharePoint:
-			return readSharePoint(ctx, w, r, asJSON, profile, outPath)
-		default:
-			return fmt.Errorf("unsupported ref kind")
-		}
+			switch r.Kind {
+			case graph.RefChat:
+				return readChat(ctx, c, w, r, asJSON, cache, origID)
+			case graph.RefChatMessage:
+				return readChatMessage(ctx, c, w, r, asJSON, pretty, origID, cache, profile)
+			case graph.RefChannel:
+				return readChannel(w, r, asJSON, origID)
+			case graph.RefChannelMessage:
+				return readChannelMessage(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
+			case graph.RefChannelReply:
+				return readChannelReply(ctx, c, w, r, asJSON, pretty, origID, profile, cache)
+			case graph.RefEvent:
+				return readEvent(ctx, c, w, r, asJSON, showBody, cache, origID)
+			case graph.RefTranscript:
+				return readTranscriptRef(ctx, c, w, r, asJSON, outPath, profile, cmd.ErrOrStderr())
+			case graph.RefUser:
+				return readUser(ctx, c, w, r, asJSON, cache, origID, profile)
+			case graph.RefMail:
+				return readMail(ctx, c, w, r, asJSON, origID, cache)
+			case graph.RefMailThread:
+				return readMailThread(ctx, c, w, r, asJSON, origID, cache)
+			case graph.RefBlob:
+				return readBlob(ctx, w, r, asJSON, profile, outPath)
+			case graph.RefSharePoint:
+				return readSharePoint(ctx, w, r, asJSON, profile, outPath)
+			default:
+				return fmt.Errorf("unsupported ref kind")
+			}
 		},
 	}
 

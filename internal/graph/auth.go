@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/cgrossde/teamscli/internal/keychain"
@@ -225,6 +226,44 @@ func GetValidToken(cfg OAuthConfig, profile string) (string, error) {
 	return refreshed.AccessToken, nil
 }
 
+// AccessTokenScopes decodes the scopes granted to a delegated Graph access
+// token. The token signature is not verified: the token came from our own
+// token endpoint, and this is only used to choose an execution path.
+//
+// Delegated v2 tokens carry a space-separated "scp" claim. A few token shapes
+// use "scopes" instead; both are handled. An absent claim yields an empty set.
+func AccessTokenScopes(token string) (map[string]struct{}, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil, fmt.Errorf("access token is not a JWT")
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		payload, err = base64.URLEncoding.DecodeString(parts[1])
+		if err != nil {
+			return nil, fmt.Errorf("decode access token payload: %w", err)
+		}
+	}
+
+	var claims struct {
+		Scp    string `json:"scp"`
+		Scopes string `json:"scopes"`
+	}
+	if err := json.Unmarshal(payload, &claims); err != nil {
+		return nil, fmt.Errorf("decode access token claims: %w", err)
+	}
+
+	raw := claims.Scp
+	if raw == "" {
+		raw = claims.Scopes
+	}
+	granted := make(map[string]struct{})
+	for _, scope := range strings.Fields(raw) {
+		granted[strings.ToLower(scope)] = struct{}{}
+	}
+	return granted, nil
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
@@ -311,7 +350,6 @@ func openWithChrome(authURL, profileDir string) error {
 	_ = os.MkdirAll(profileDir, 0o700)
 
 	chromeArgs := []string{
-		"--no-sandbox",
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--use-mock-keychain=false",
@@ -362,20 +400,29 @@ func chromeAppBundle(binary string) string {
 }
 
 // closeChromeWindow terminates the Chrome instance launched with the given
-// user-data-dir. Sends SIGTERM so Chrome can flush session state (avoids the
-// "Restore pages?" dialog), then waits briefly before sending SIGKILL if it
-// hasn't exited yet. Targets only the teamscli-owned profile via the unique
+// user-data-dir. Sends SIGTERM so Chrome can flush its cookie store cleanly,
+// then polls until all matching processes exit before sending SIGKILL to any
+// stragglers. Targets only the teamscli-owned profile via the unique
 // user-data-dir path.
 func closeChromeWindow(profileDir string) {
-	// SIGTERM first — gives Chrome time to flush session state cleanly
-	// and avoids the "Restore pages?" dialog on next launch.
-	// "--" is required: the pattern starts with "--user-data-dir" which pkill
-	// would otherwise parse as a flag, causing a silent exit-2 failure.
-	_ = exec.Command("pkill", "-TERM", "-f", "--", "--user-data-dir="+profileDir).Run()
-	// Wait up to 1.5s for Chrome to exit; the window should disappear in this window.
-	time.Sleep(1500 * time.Millisecond)
-	// SIGKILL any remaining processes (renderer helpers, GPU process, etc.).
-	_ = exec.Command("pkill", "-KILL", "-f", "--", "--user-data-dir="+profileDir).Run()
+	pattern := "--user-data-dir=" + profileDir
+	_ = exec.Command("pkill", "-TERM", "-f", "--", pattern).Run()
+
+	// Poll until Chrome has fully exited (cookie store flushed to disk).
+	// Chrome flushes SQLite WAL on clean shutdown; SIGKILL before that
+	// discards all cookies written during the session.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(300 * time.Millisecond)
+		err := exec.Command("pgrep", "-f", "--", pattern).Run()
+		if err != nil {
+			// pgrep exit 1 means no matching processes — Chrome has exited.
+			return
+		}
+	}
+
+	// Chrome didn't exit cleanly within 10s — force kill stragglers.
+	_ = exec.Command("pkill", "-KILL", "-f", "--", pattern).Run()
 }
 
 // FindChromeBinary returns the path to the first Chrome/Chromium/Brave binary
@@ -408,4 +455,3 @@ func FindChromeBinary() (string, error) {
 	}
 	return "", fmt.Errorf("no Chrome, Chromium, or Brave browser found; install Google Chrome or set CHROME_APP")
 }
-
