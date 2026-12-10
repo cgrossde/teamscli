@@ -32,9 +32,14 @@ The resolved client ID, tenant, and scope list are stored in the profile's
 Keychain entry at login. Later refreshes use the stored values, so
 `teamscli auth refresh` and the background launchd daemon do not need the
 `TEAMSCLI_*` variables in their environment. Profiles created by an older
-teamscli have no stored OAuth configuration and fall back to the environment
-and compiled-in defaults; re-run `teamscli auth login` to persist custom
-values.
+teamscli have no stored OAuth configuration and use the compiled-in defaults;
+re-run `teamscli auth login` with the variables set to persist custom values.
+
+`auth login` and `auth reauth` on an existing profile start from its stored
+values; each `TEAMSCLI_*` variable that is set overrides only its own field.
+Re-logging in from a shell without the variables therefore keeps the profile's
+client, tenant, and scopes. To return a profile to the defaults, run
+`teamscli auth logout` first.
 
 ### Meeting transcript access
 

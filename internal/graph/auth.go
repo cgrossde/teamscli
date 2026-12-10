@@ -29,8 +29,8 @@ const (
 	graphBase       = "https://graph.microsoft.com/v1.0"
 )
 
-// OAuthConfig holds the PKCE client configuration. Callers resolve it once via
-// OAuthConfigFromEnv and pass it to Login and Refresh.
+// OAuthConfig holds the PKCE client configuration. Login takes it from
+// OAuthConfigFromEnv; Refresh takes it from OAuthConfigFromEntry.
 type OAuthConfig struct {
 	ClientID     string
 	TenantID     string
@@ -39,22 +39,24 @@ type OAuthConfig struct {
 	AuthorizeURL string
 }
 
-// OAuthConfigFromEnv builds an OAuthConfig from environment variables, falling
-// back to compiled-in defaults. Recognised variables:
+// OAuthConfigFromEnv overrides base with the environment variables that are
+// set; unset variables keep base's value. Pass OAuthConfigFromEntry of the
+// existing profile so a re-login without the variables keeps the profile's
+// client, tenant, and scopes. Recognised variables:
 //
 //	TEAMSCLI_CLIENT_ID  — OAuth application (client) ID
 //	TEAMSCLI_TENANT_ID  — Azure AD tenant ID or "common"
 //	TEAMSCLI_SCOPES     — space-separated OAuth scope list
-func OAuthConfigFromEnv() OAuthConfig {
-	clientID := defaultClientID
+func OAuthConfigFromEnv(base OAuthConfig) OAuthConfig {
+	clientID := base.ClientID
 	if v := os.Getenv("TEAMSCLI_CLIENT_ID"); v != "" {
 		clientID = v
 	}
-	tenantID := defaultTenantID
+	tenantID := base.TenantID
 	if v := os.Getenv("TEAMSCLI_TENANT_ID"); v != "" {
 		tenantID = v
 	}
-	scopes := defaultScopes
+	scopes := base.Scopes
 	if v := os.Getenv("TEAMSCLI_SCOPES"); v != "" {
 		scopes = v
 	}

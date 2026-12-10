@@ -340,6 +340,12 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 		}
 		defer unlockChrome()
 
+		// Read before reauth deletes the entry: re-logging in without the
+		// TEAMSCLI_* variables must keep the profile's client, tenant, and
+		// scopes. A missing or unreadable entry means a fresh profile.
+		existing, _ := keychain.Load(profile)
+		oauthCfg := graph.OAuthConfigFromEnv(graph.OAuthConfigFromEntry(existing))
+
 		if isReauth {
 			derr := keychain.WithLock(profile, func() error { return keychain.Delete(profile) })
 			if derr != nil && !errors.Is(derr, keychain.ErrNotFound) {
@@ -366,7 +372,7 @@ func makeLoginRunE(stdout, stderr io.Writer, isReauth bool) func(*cobra.Command,
 		}
 
 		start := time.Now()
-		entry, loginErr, planeAErr := graph.Login(c.Context(), graph.OAuthConfigFromEnv(), profile, whileChromeOpen)
+		entry, loginErr, planeAErr := graph.Login(c.Context(), oauthCfg, profile, whileChromeOpen)
 		if loginErr != nil {
 			output.Print(c.OutOrStdout(), c.ErrOrStderr(), output.Result{
 				Stderr:   fmt.Sprintf("login failed for profile %q: %v", profile, loginErr),
