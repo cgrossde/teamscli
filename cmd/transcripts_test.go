@@ -136,6 +136,61 @@ func TestSelectTranscript(t *testing.T) {
 	}
 }
 
+func TestBrowserRecordingSelection(t *testing.T) {
+	at := func(s string) time.Time {
+		v, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	event := func(start, end string) *graph.CalendarEvent {
+		return &graph.CalendarEvent{
+			Start: graph.DateTimeTimeZone{DateTime: start, TimeZone: "UTC"},
+			End:   graph.DateTimeTimeZone{DateTime: end, TimeZone: "UTC"},
+		}
+	}
+	// Newest first, as FindAllMeetingRecordings returns them.
+	recs := []graph.MeetingRecording{
+		{URL: "https://contoso-my.sharepoint.com/oct29", CreatedAt: at("2026-10-29T15:43:55Z")},
+		{URL: "https://graph.microsoft.com/v1.0/hosted", CreatedAt: at("2026-09-24T15:40:00Z")},
+		{URL: "https://contoso-my.sharepoint.com/sep24", CreatedAt: at("2026-09-24T15:33:35Z")},
+	}
+
+	tests := []struct {
+		name    string
+		date    string
+		event   *graph.CalendarEvent
+		wantURL string // "" = no recording for the occurrence
+	}{
+		{"unrecorded occurrence does not fall back to an older one", "", event("2026-12-03T15:00:00.0000000", "2026-12-03T16:00:00.0000000"), ""},
+		{"recorded occurrence", "", event("2026-10-29T14:00:00.0000000", "2026-10-29T15:00:00.0000000"), "https://contoso-my.sharepoint.com/oct29"},
+		{"recording posted before the occurrence started is excluded", "", event("2026-10-29T16:00:00.0000000", "2026-10-29T17:00:00.0000000"), ""},
+		{"graph-hosted URL is skipped for the SharePoint one", "", event("2026-09-24T14:00:00.0000000", "2026-09-24T15:00:00.0000000"), "https://contoso-my.sharepoint.com/sep24"},
+		{"date overrides the event", "2026-10-29", event("2026-12-03T15:00:00.0000000", "2026-12-03T16:00:00.0000000"), "https://contoso-my.sharepoint.com/oct29"},
+		{"date without a recording", "2026-10-30", nil, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			from, to, scoped, err := browserRecordingWindow(tt.date, tt.event)
+			if err != nil || !scoped {
+				t.Fatalf("window: scoped=%v err=%v", scoped, err)
+			}
+			got, ok := selectRecording(recs, from, to)
+			if got.URL != tt.wantURL || ok != (tt.wantURL != "") {
+				t.Fatalf("got %q ok=%v, want %q", got.URL, ok, tt.wantURL)
+			}
+		})
+	}
+
+	if _, _, scoped, err := browserRecordingWindow("", nil); err != nil || scoped {
+		t.Fatalf("chat ref without --date must stay unscoped: scoped=%v err=%v", scoped, err)
+	}
+	if _, _, _, err := browserRecordingWindow("2026/10/29", nil); err == nil {
+		t.Fatal("expected an error for a malformed --date")
+	}
+}
+
 func TestRenderTranscript(t *testing.T) {
 	result := transcriptResult{
 		Source:          "graph",

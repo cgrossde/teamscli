@@ -103,7 +103,9 @@ teamscli meetings recordings chat:46fe4bf4
 
 `--source auto` (default) uses Graph when the token has
 `OnlineMeetings.Read` + `OnlineMeetingTranscript.Read.All`, otherwise the
-browser path for event/join-URL/chat refs. A stderr note reports the fallback.
+browser path for event/join-URL/chat refs. A `note:` line (JSON: `note`) reports the fallback.
+On the browser path, `event:` refs and `--date` only accept a recording of that
+occurrence; otherwise the command fails instead of returning an older recording.
 `transcript:` refs require Graph scopes; there is no browser equivalent.
 Use `--source graph` to force Graph or `--source browser` to force Chrome.
 

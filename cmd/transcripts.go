@@ -136,7 +136,7 @@ type transcriptScopeChecker interface {
 
 // chooseTranscriptSource implements --source auto. It returns the chosen
 // source plus a human-readable reason when a fallback happened. The caller
-// prints the reason to stderr (never stdout).
+// attaches the reason to the result as its Note.
 func chooseTranscriptSource(c transcriptScopeChecker, r graph.Ref, requested string) (transcriptSource, string, error) {
 	kind := classifyTranscriptRef(r)
 	if kind == transcriptRefUnsupported {
@@ -429,18 +429,24 @@ func fetchBrowserTranscript(ctx context.Context, client *graph.Client, r graph.R
 	if flags.VTT {
 		return transcriptResult{}, fmt.Errorf("--vtt is only available on the Graph transcript path; omit --vtt or grant transcript scopes and use --source graph")
 	}
+	if flags.ID != "" {
+		return transcriptResult{}, fmt.Errorf("--id selects a Graph transcript and is not available on the browser path; use --date or --recording-url")
+	}
 
 	var (
 		chatID     string
 		topic      string
 		meetingEnd time.Time
+		event      *graph.CalendarEvent
 	)
 
 	switch classifyTranscriptRef(r) {
 	case transcriptRefChat:
 		chatID = r.ChatID
 	case transcriptRefEvent, transcriptRefJoinURL:
-		_, joinURL, event, err := resolveTranscriptMeeting(ctx, client, r)
+		var joinURL string
+		var err error
+		_, joinURL, event, err = resolveTranscriptMeeting(ctx, client, r)
 		if err != nil {
 			return transcriptResult{}, err
 		}
@@ -456,19 +462,41 @@ func fetchBrowserTranscript(ctx context.Context, client *graph.Client, r graph.R
 		return transcriptResult{}, fmt.Errorf("%s refs have no browser equivalent; use an event:/chat: ref", kindName(classifyTranscriptRef(r)))
 	}
 
-	info, err := graph.FindMeetingRecordingURL(ctx, client, chatID)
+	from, to, scoped, err := browserRecordingWindow(flags.Date, event)
 	if err != nil {
-		if errors.Is(err, graph.ErrNoRecording) {
-			return transcriptResult{}, fmt.Errorf("no completed recording found in chat %s\n"+
-				"The meeting must have been recorded and the recording must be marked 'success'.\n"+
-				"System messages (callRecordingEventMessageDetail) are only visible in meeting-type chats.", chatID)
+		return transcriptResult{}, err
+	}
+
+	var recordingURL string
+	if scoped {
+		recs, err := graph.FindAllMeetingRecordings(ctx, client, chatID)
+		if err != nil && !errors.Is(err, graph.ErrNoRecording) {
+			return transcriptResult{}, fmt.Errorf("scanning meeting chat for recordings: %w", err)
 		}
-		return transcriptResult{}, fmt.Errorf("scanning meeting chat for recording: %w", err)
-	}
-	if info.Topic != "" {
+		rec, ok := selectRecording(recs, from, to)
+		if !ok {
+			return transcriptResult{}, fmt.Errorf("no completed recording for this meeting between %s and %s (UTC) in chat %s\n"+
+				"The occurrence may not have been recorded — run: teamscli meetings recordings chat:%s",
+				from.UTC().Format("2006-01-02 15:04"), to.UTC().Format("2006-01-02 15:04"), chatID, chatID)
+		}
+		recordingURL = rec.URL
+		if topic == "" {
+			if ch, err := graph.GetChat(ctx, client, chatID); err == nil {
+				topic = ch.Topic
+			}
+		}
+	} else {
+		info, err := graph.FindMeetingRecordingURL(ctx, client, chatID)
+		if err != nil {
+			if errors.Is(err, graph.ErrNoRecording) {
+				return transcriptResult{}, fmt.Errorf("no completed recording found in chat %s\n"+
+					"The meeting must have been recorded and the recording must be marked 'success'.\n"+
+					"System messages (callRecordingEventMessageDetail) are only visible in meeting-type chats.", chatID)
+			}
+			return transcriptResult{}, fmt.Errorf("scanning meeting chat for recording: %w", err)
+		}
+		recordingURL = info.RecordingURL
 		topic = info.Topic
-	}
-	if !info.MeetingEnd.IsZero() {
 		meetingEnd = info.MeetingEnd
 	}
 
@@ -479,7 +507,7 @@ func fetchBrowserTranscript(ctx context.Context, client *graph.Client, r graph.R
 	scrapeCtx, cancel := context.WithTimeout(ctx, time.Duration(timeout)*time.Second)
 	defer cancel()
 
-	scraped, err := browser.ScrapeTranscript(scrapeCtx, info.RecordingURL, flags.ChromeProfile, !flags.NoHeadless)
+	scraped, err := browser.ScrapeTranscript(scrapeCtx, recordingURL, flags.ChromeProfile, !flags.NoHeadless)
 	if err != nil {
 		msg := err.Error()
 		if strings.Contains(msg, "access denied") {
@@ -492,10 +520,56 @@ func fetchBrowserTranscript(ctx context.Context, client *graph.Client, r graph.R
 	return transcriptResult{
 		Source:       string(transcriptSourceBrowser),
 		Topic:        topic,
-		RecordingURL: info.RecordingURL,
+		RecordingURL: recordingURL,
 		MeetingEnd:   meetingEnd,
 		Plain:        scraped.Plain,
 	}, nil
+}
+
+// recordingPostGrace bounds how long after an occurrence ends its
+// recording-complete chat message may be posted. The message arrives after the
+// recording is processed, not when the meeting ends.
+const recordingPostGrace = 6 * time.Hour
+
+// browserRecordingWindow returns the time range a recording-complete message
+// must fall in to belong to the requested occurrence. --date wins over the
+// event, matching the Graph path. scoped is false when neither is set, in
+// which case the newest recording in the chat is used.
+func browserRecordingWindow(date string, event *graph.CalendarEvent) (from, to time.Time, scoped bool, err error) {
+	if date != "" {
+		day, err := time.Parse("2006-01-02", date)
+		if err != nil {
+			return time.Time{}, time.Time{}, false, fmt.Errorf("--date: invalid date %q: use YYYY-MM-DD", date)
+		}
+		return day, day.Add(24 * time.Hour), true, nil
+	}
+	if event == nil {
+		return time.Time{}, time.Time{}, false, nil
+	}
+	start, end := graph.EventStartTime(*event), graph.EventEndTime(*event)
+	if start.IsZero() || end.IsZero() {
+		return time.Time{}, time.Time{}, false, fmt.Errorf("event has no start or end time; use --date or --recording-url")
+	}
+	return start, end.Add(recordingPostGrace), true, nil
+}
+
+// selectRecording returns the newest recording posted within [from, to].
+// Graph hosted-content URLs are skipped: the browser scrape needs a SharePoint
+// URL.
+func selectRecording(recs []graph.MeetingRecording, from, to time.Time) (graph.MeetingRecording, bool) {
+	var best graph.MeetingRecording
+	for _, rec := range recs {
+		if rec.CreatedAt.Before(from) || rec.CreatedAt.After(to) {
+			continue
+		}
+		if strings.HasPrefix(rec.URL, "https://graph.microsoft.com") {
+			continue
+		}
+		if best.URL == "" || rec.CreatedAt.After(best.CreatedAt) {
+			best = rec
+		}
+	}
+	return best, best.URL != ""
 }
 
 // runTranscriptRecordingURL handles `meetings transcript --recording-url`,

@@ -186,10 +186,15 @@ See [auth.md](auth.md) for the app-registration and tenant requirements.
 
 ### Browser path
 
-1. Select the recording URL. With a `chat:` ref, scan the meeting chat for a
-   completed `callRecordingEventMessageDetail` system message
-   (`Chat.ReadWrite`). With `--recording-url`, use the supplied SharePoint URL
-   and skip chat discovery.
+1. Select the recording URL from the meeting chat's completed
+   `callRecordingEventMessageDetail` system messages (`Chat.ReadWrite`):
+   - `event:` refs: the newest recording posted between the occurrence's start
+     and 6 hours after its end. If there is none, the command fails; it never
+     returns another occurrence's recording.
+   - `--date`: the newest recording posted on that UTC date (overrides the
+     event window).
+   - `chat:` and join-URL refs without `--date`: the newest recording.
+   - `--recording-url`: the supplied SharePoint URL; chat discovery is skipped.
 2. Open the recording URL in headless Chrome using the profile populated by
    `teamscli auth login`.
 3. Resolve the SharePoint file, list transcripts, select the default
@@ -211,8 +216,8 @@ Requirements:
 | Flag | Type | Description |
 |---|---|---|
 | `--source` | string | `auto` (default), `graph`, or `browser` |
-| `--id <transcriptId>` | string | Select a specific transcript when a meeting has several |
-| `--date YYYY-MM-DD` | string | Select the transcript created on this UTC date; defaults to the event's start date (UTC) for `event:` refs |
+| `--id <transcriptId>` | string | Select a specific transcript when a meeting has several (Graph path only) |
+| `--date YYYY-MM-DD` | string | Select the transcript (Graph) or recording (browser) created on this UTC date; defaults to the event's occurrence for `event:` refs |
 | `--recording-url <url>` | string | Transcribe this exact HTTPS SharePoint recording instead of discovering the latest recording from a chat ref (browser source) |
 | `--vtt` | bool | Output raw VTT (Graph path only; the browser path errors instead of silently returning plain text) |
 | `--json` | bool | Emit one JSON object (schema below) |

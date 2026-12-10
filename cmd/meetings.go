@@ -292,14 +292,16 @@ Supported refs:
 The default --source auto uses the Graph transcript API when the access token
 has the required scopes (OnlineMeetings.Read, OnlineMeetingTranscript.Read.All)
 and automatically falls back to the headless-Chrome/SharePoint path when those
-scopes are absent. The fallback prints a note to stderr; stdout stays clean.
-Use --source graph to force Graph (and get a corrective error instead of a
-fallback), or --source browser to force Chrome.
+scopes are absent. The fallback adds a "note:" line after the transcript (a
+"note" field with --json). Use --source graph to force Graph (and get a
+corrective error instead of a fallback), or --source browser to force Chrome.
 
 The browser path scans the meeting chat for a completed recording, then
 downloads the full speaker-attributed transcript via the SharePoint session in
-the teamscli Chrome profile. With --recording-url it uses that exact recording
-and skips chat discovery. It requires 'teamscli auth login' to have run at
+the teamscli Chrome profile. For event: refs and with --date it only accepts a
+recording of that occurrence and fails otherwise; chat: refs without --date
+use the newest recording. --id is Graph-only. With --recording-url it uses
+that exact recording and skips chat discovery. It requires 'teamscli auth login' to have run at
 least once, a completed recording, and Google Chrome or Chromium.`,
 		Example: `  teamscli meetings transcript transcript:<meeting-id>:<transcript-id>
   teamscli meetings transcript event:AAMkADI2YWY...
