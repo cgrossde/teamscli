@@ -114,7 +114,7 @@ internal/keychain/      ← macOS Keychain: save/load/delete/list credentials
 | `client_id` | `14d82eec-204b-4c2f-b7e8-296a70dab67e` (Microsoft Graph PowerShell public client; pre-consented for delegated read scopes in most tenants — no app registration required) |
 | `redirect_uri` | `http://localhost:<ephemeral>/callback` |
 | Flow | PKCE auth-code |
-| Scopes | `Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access` |
+| Scopes | Defaults: `Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All offline_access`. `OnlineMeetings.Read` and `OnlineMeetingTranscript.Read.All` are **opt-in** via `TEAMSCLI_CLIENT_ID`, `TEAMSCLI_TENANT_ID`, and `TEAMSCLI_SCOPES`; they are not in the compiled-in defaults, so users without admin consent can still log in. |
 | `access_token` TTL | 1 hour |
 | `refresh_token` TTL | ~90 days |
 
@@ -275,7 +275,9 @@ teamscli/
 │   ├── search_chats.go             # searchChats: Plane A full-scan + Graph fallback; blob-warm side effect
 │   ├── activity.go                 # @mentions, messages, and recording notifications
 │   ├── calendar.go                 # calendar list/show/today/next
-│   ├── meetings.go                 # meetings list/show/transcript/recordings
+│   ├── meetings.go                 # meetings list/show/transcript/transcripts/recordings
+│   ├── transcripts.go              # transcript ref routing, scope-aware source selection, rendering
+│   ├── transcripts_acquire.go      # acquire-transcripts: date range, manifest, safe file writes
 │   ├── daemon.go                   # launchd background token-refresh daemon (start/stop/status/logs)
 │   ├── send.go                     # send a message to a whitelisted chat
 │   ├── reply.go                    # threaded reply (channel) or new message (chat)
@@ -307,7 +309,8 @@ teamscli/
 │   │   ├── teams.go                # /me/joinedTeams, /teams/{}/channels, /teams/{}/channels/{}/messages
 │   │   ├── messages.go             # shared ChatMessage type, replies, attachments, formatting
 │   │   ├── calendar.go             # /me/calendarView, /me/events
-│   │   ├── meetings.go             # /me/onlineMeetings, transcripts (VTT parser), recordings
+│   │   ├── meetings.go             # VTT parser (ParseVTTToText, IsVTT)
+│   │   ├── transcripts.go          # /me/onlineMeetings transcripts: resolve, list, download VTT
 │   │   ├── transcript.go           # FindMeetingRecordingURL, FindAllMeetingRecordings, ErrNoRecording
 │   │   ├── people.go               # /users/{upn}, /users?$search=; GetMe with idcache
 │   │   ├── activity.go             # mentions/messages/recording aggregation from recent chats
@@ -473,6 +476,9 @@ Full field documentation is in each command's doc file under `docs/`. Quick refe
 | `activity --json` | `type`, `chatId`, `chat_short_id`, `from?`, `createdDateTime`, `preview?`, `chatRef`, `recordingName?`, `recordingUrl?`, `recordingDuration?` | always emits `_pagination` |
 | `calendar list --json` | `id`, `short_id`, `subject`, `start`, `end`, `isAllDay`, `isOnlineMeeting`, `isCancelled`, `organizer`, `joinUrl`, `responseStatus` | none |
 | `meetings list --json` | `id`, `short_id`, `subject`, `start`, `end`, `organizer`, `joinUrl` | none |
+| `meetings transcript --json` | `topic`, `source`, `meetingId`, `transcriptId`, `createdDateTime`, `recordingUrl`, `meetingEnd`, `transcript` (or `vtt` with `--vtt`); `path` when `--out` is used | none |
+| `meetings transcripts --json` | `meetingId`, `id`, `createdDateTime`, `ref` | none |
+| `meetings acquire-transcripts --json` | `status`, `meetingId`, `transcriptId`, `subject`, `createdDateTime`, `vttFile`, `txtFile`, `reason` | none |
 | `meetings recordings --json` | `url`, `displayName`, `duration`, `createdAt` | none |
 | `id --json` | `short_id`, `kind`, `native_id`, `display`, `upn`, `last_seen` | none |
 | `mail list --json` | `id`, `short_id`, `conversationId`, `conversation_short_id`, `subject`, `from`, `receivedDateTime`, `isRead`, `hasAttachments`, `bodyPreview`, `threadCount` | `_pagination` when more exist |

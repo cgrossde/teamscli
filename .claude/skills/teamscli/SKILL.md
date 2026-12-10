@@ -90,6 +90,7 @@ teamscli chats list --type meeting --since 7d
 
 # 2. Fetch transcript
 teamscli meetings transcript chat:46fe4bf4
+teamscli meetings transcript event:a3f2b1c8      # one occurrence of a recurring meeting
 
 # 3. JSON for downstream processing
 teamscli meetings transcript chat:46fe4bf4 --json | jq .transcript

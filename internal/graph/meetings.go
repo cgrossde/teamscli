@@ -2,15 +2,14 @@ package graph
 
 // meetings.go — VTT transcript utilities.
 //
-// The /me/onlineMeetings Graph endpoints (GetOnlineMeeting, ListOnlineMeetings,
-// transcripts, recordings) require OnlineMeetings.Read / OnlineMeetingTranscript.Read.All
-// which are admin-consent-gated in the Microsoft 365 tenant. Those functions have been removed.
+// The /me/onlineMeetings Graph endpoints require OnlineMeetings.Read and
+// OnlineMeetingTranscript.Read.All. Those scopes are opt-in via TEAMSCLI_SCOPES;
+// the Graph implementation lives in transcripts.go. When the scopes are not
+// granted, cmd/meetings.go falls back to the SharePoint browser path using
+// ParseVTTToText and IsVTT below.
 //
-// Meetings are accessible via the calendar API — use ListCalendarEvents with
-// CalendarEvent.IsOnlineMeeting filtering (see cmd/meetings.go).
-//
-// ParseVTTToText and IsVTT are kept here for use when Plane A transcript fetch
-// is implemented.
+// Meetings are also accessible via the calendar API — use ListCalendarEvents
+// with CalendarEvent.IsOnlineMeeting filtering (see cmd/meetings.go).
 
 import (
 	"bytes"

@@ -16,6 +16,70 @@ All commands except `auth login` and `auth reauth` resolve the profile via `--pr
 
 ---
 
+## OAuth configuration and opt-in scopes
+
+The compiled-in defaults use the Microsoft Graph PowerShell public client in
+the `common` tenant with the scopes needed for chat, mail, and calendar. They
+do **not** include the meeting transcript scopes.
+
+| Environment variable | Purpose |
+|---|---|
+| `TEAMSCLI_CLIENT_ID` | OAuth public-client application (client) ID |
+| `TEAMSCLI_TENANT_ID` | Tenant ID, or `common` |
+| `TEAMSCLI_SCOPES` | Complete space-separated scope list; **replaces** the defaults |
+
+The resolved client ID, tenant, and scope list are stored in the profile's
+Keychain entry at login. Later refreshes use the stored values, so
+`teamscli auth refresh` and the background launchd daemon do not need the
+`TEAMSCLI_*` variables in their environment. Profiles created by an older
+teamscli have no stored OAuth configuration and use the compiled-in defaults;
+re-run `teamscli auth login` with the variables set to persist custom values.
+
+`auth login` and `auth reauth` on an existing profile start from its stored
+values; each `TEAMSCLI_*` variable that is set overrides only its own field.
+Re-logging in from a shell without the variables therefore keeps the profile's
+client, tenant, and scopes. To return a profile to the defaults, run
+`teamscli auth logout` first.
+
+### Meeting transcript access
+
+Graph transcript commands need two delegated permissions:
+
+- `OnlineMeetings.Read` — resolve a Teams join URL to an online meeting
+- `OnlineMeetingTranscript.Read.All` — list and download transcripts
+
+Both must be present on the app registration with admin consent. Then set the
+full scope list and re-authenticate:
+
+```sh
+export TEAMSCLI_CLIENT_ID='<app-id>'
+export TEAMSCLI_TENANT_ID='<tenant-id>'
+export TEAMSCLI_SCOPES='Mail.Read Mail.ReadWrite Chat.ReadWrite Calendars.Read User.Read User.ReadBasic.All ChatMessage.Send ChannelMessage.Send Team.ReadBasic.All Channel.ReadBasic.All OnlineMeetings.Read OnlineMeetingTranscript.Read.All offline_access'
+
+teamscli auth logout --profile work
+teamscli auth login  --profile work
+```
+
+Changing `TEAMSCLI_SCOPES` requires logout + login; a cached access token
+keeps its original scopes for up to an hour, and `auth refresh` alone may not
+trigger the consent round-trip.
+
+The app registration must allow `http://localhost:3199` as a public-client
+redirect URI — that port is hardcoded by the PKCE callback server.
+
+**Users without admin consent** omit the two transcript scopes from
+`TEAMSCLI_SCOPES`. Login succeeds, and `teamscli meetings transcript` selects
+the browser fallback automatically (see [meetings.md](meetings.md)). If
+`auth login` fails with `consent_required` or `AADSTS65001`, the app or tenant
+does not grant the scopes; remove them and use the fallback.
+
+> The M365 CLI requests `{resource}/.default`, which returns every delegated
+> permission already consented on the app. teamscli requests only the scopes
+> named in `TEAMSCLI_SCOPES`, so the same app ID can work with `m365` while
+> teamscli still needs the explicit transcript scopes added.
+
+---
+
 ## auth login
 
 Authenticate via PKCE and save a new profile to the Keychain.

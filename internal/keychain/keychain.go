@@ -47,6 +47,14 @@ type Entry struct {
 	Account string    `json:"account,omitempty"`
 	SavedAt time.Time `json:"saved_at"`
 
+	// OAuth configuration used to create this profile. Persisting it lets
+	// refresh work without the environment that performed login (notably the
+	// launchd daemon, which only sets PATH). Entries created by upstream
+	// teamscli omit these fields and use the compiled-in defaults.
+	ClientID string `json:"client_id,omitempty"`
+	TenantID string `json:"tenant_id,omitempty"`
+	Scopes   string `json:"scopes,omitempty"`
+
 	// Plane A credentials — added by the second PKCE flow in auth login.
 	// Access tokens are derived at runtime by TokenManager and stay in memory.
 	PlaneARefreshToken string `json:"planea_refresh_token,omitempty"`
